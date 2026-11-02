@@ -29,7 +29,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173",
-        "https://hackathon-frontend-mcx18fnf6-ytomo83.vercel.app/",
+        "https://hackathon-frontend-mcx18fnf6-ytomo83.vercel.app",
     ],
     allow_credentials=False,
     allow_methods=["GET"],
