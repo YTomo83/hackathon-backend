@@ -1,7 +1,42 @@
+# webapiフォルダで docker compose up --build を実行する。
 services:
   api:
     build: .
+    # DBユーザー・パスワードなどをコンテナの環境変数へ渡す。
+    env_file:
+      - .env
+    environment:
+      # .envの証明書パスはMac側の保存先。コンテナでは共有先のパスに置き換える。
+      DB_SSL_CA: /certs/server-ca.pem
+      DB_SSL_CERT: /certs/client-cert.pem
+      DB_SSL_KEY: /certs/client-key.pem
+      # このComposeはローカルのTCP直接接続用。ソケット設定より優先させる。
+      INSTANCE_UNIX_SOCKET: ""
+    # Cloud SQLのDNS名をパブリックIPへ対応付け、SSLのホスト名検証を維持する。
+    extra_hosts:
+      - "${DB_HOST}:${DB_HOST_IP:?Set DB_HOST_IP in .env}"
     ports:
       - "8000:8000"
     volumes:
+      # ローカルのコードをコンテナの作業フォルダへ共有する。
       - .:/src
+      # ${...}はComposeが.envから読むMac側のパス。証明書は読み取り専用で共有する。
+      # ファイルがない場合に空ディレクトリを作らず、設定ミスとして停止する。
+      - type: bind
+        source: ${DB_SSL_CA:?Set DB_SSL_CA in .env}
+        target: /certs/server-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DB_SSL_CERT:?Set DB_SSL_CERT in .env}
+        target: /certs/client-cert.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DB_SSL_KEY:?Set DB_SSL_KEY in .env}
+        target: /certs/client-key.pem
+        read_only: true
+        bind:
+          create_host_path: false
