@@ -1,5 +1,3 @@
 fastapi[standard]
-openai
-sqlalchemy
+sqlalchemy[asyncio]>=2.0,<3.0
 asyncmy
-cryptography

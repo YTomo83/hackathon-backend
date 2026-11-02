@@ -1,7 +1,70 @@
-from fastapi import FastAPI
+"""APIの稼働確認と、MySQLへの保存・取得だけを行う。"""
 
-app = FastAPI()
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+from .database import create_db_engine
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # 接続プールは起動時に1つ作り、終了時に閉じる。
+    app.state.db = create_db_engine()
+    try:
+        yield
+    finally:
+        await app.state.db.dispose()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.exception_handler(SQLAlchemyError)
+async def database_error(request: Request, error: SQLAlchemyError):
+    # DBの内部情報やパスワードを利用者へ返さない。
+    return JSONResponse(status_code=503, content={"detail": "Database operation failed"})
+
+
+class Message(BaseModel):
+    # 前後の空白を除き、空文字や長すぎる入力を拒否する。
+    model_config = ConfigDict(str_strip_whitespace=True)
+    message: str = Field(min_length=1, max_length=200)
+
 
 @app.get("/hello")
-def get_hello() -> dict[str, str]:
+def hello():
+    # API自体の稼働確認。この処理ではDBへ問い合わせない。
     return {"message": "Hello World!"}
+
+
+@app.post("/connection-tests", status_code=201)
+async def save_message(body: Message, request: Request):
+    # begin()は正常終了時に保存を確定し、失敗時には取り消す。
+    async with request.app.state.db.begin() as connection:
+        # 入力はSQLに連結せず、パラメーターで渡す。
+        result = await connection.execute(
+            text("INSERT INTO connection_tests (message) VALUES (:message)"),
+            {"message": body.message},
+        )
+        # 自動採番されたIDで、保存した行を読み直す。
+        saved = await connection.execute(
+            text("SELECT id, message, created_at FROM connection_tests WHERE id = :id"),
+            {"id": result.lastrowid},
+        )
+        row = dict(saved.mappings().one())
+    return row
+
+
+@app.get("/connection-tests")
+async def get_messages(request: Request):
+    # 無制限に取得しないよう、新しい順に100件まで返す。
+    async with request.app.state.db.connect() as connection:
+        result = await connection.execute(text(
+            "SELECT id, message, created_at FROM connection_tests ORDER BY id DESC LIMIT 100"
+        ))
+        return [dict(row) for row in result.mappings()]
