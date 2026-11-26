@@ -1,0 +1,33 @@
+from typing import Protocol
+
+from ..domain.models import User
+
+
+class InvalidIdentityToken(Exception):
+    pass
+
+
+class IdentityServiceUnavailable(Exception):
+    pass
+
+
+class UserRepositoryUnavailable(Exception):
+    pass
+
+
+class IdentityVerifier(Protocol):
+    async def verify(self, token: str) -> str: ...
+
+
+class UserRepository(Protocol):
+    async def get_or_create(self, user: User) -> User: ...
+
+
+class RegisterUser:
+    def __init__(self, identity: IdentityVerifier, users: UserRepository):
+        self.identity = identity
+        self.users = users
+
+    async def execute(self, token: str) -> User:
+        uid = await self.identity.verify(token)
+        return await self.users.get_or_create(User(firebase_uid=uid))

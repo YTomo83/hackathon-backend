@@ -1,30 +1,47 @@
-"""APIの稼働確認と、MySQLへの保存・取得だけを行う。"""
+"""FastAPIの起動設定と疎通確認API。"""
 
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from firebase_admin import delete_app, initialize_app
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from .application.users import RegisterUser
 from .database import create_db_engine
+from .infrastructure.firebase_identity import FirebaseIdentityVerifier
+from .infrastructure.mysql_users import MySQLUserRepository
+from .presentation.users import router as users_router
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 接続プールは起動時に1つ作り、終了時に閉じる。
     app.state.db = create_db_engine()
+    app.state.register_user = None
+    firebase_app = None
     try:
+        project_id = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+        if project_id:
+            firebase_app = initialize_app(options={"projectId": project_id, "httpTimeout": 10})
+            app.state.register_user = RegisterUser(
+                FirebaseIdentityVerifier(firebase_app), MySQLUserRepository(app.state.db)
+            )
         yield
     finally:
+        if firebase_app is not None:
+            delete_app(firebase_app)
         await app.state.db.dispose()
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(users_router)
 
-# ローカルとVercelのReact画面から、DB接続確認の取得APIを呼び出せるようにする。
+# ローカルとVercelのReact画面から、Bearer認証付きのAPIを呼び出せるようにする。
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -32,8 +49,8 @@ app.add_middleware(
         "https://hackathon-frontend-brown.vercel.app",
     ],
     allow_credentials=False,
-    allow_methods=["GET"],
-    allow_headers=["*"],
+    allow_methods=["GET", "PUT"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 

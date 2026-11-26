@@ -1,3 +1,4 @@
 fastapi[standard]
 sqlalchemy[asyncio]>=2.0,<3.0
 asyncmy
+firebase-admin>=7,<8

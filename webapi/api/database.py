@@ -32,7 +32,7 @@ def create_db_engine():
     # Cloud RunはUnixソケット、ローカルはTCP＋SSLで接続する。
     # ソケットが指定されている場合は、ローカル用の設定を使わない。
     socket_path = os.environ.get("INSTANCE_UNIX_SOCKET")
-    options = {"connect_timeout": 10}
+    options = {"connect_timeout": 10, "init_command": "SET time_zone = '+00:00'"}
     host, port = None, None
     if socket_path:
         options["unix_socket"] = socket_path

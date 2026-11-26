@@ -10,6 +10,7 @@ services:
       DB_SSL_CA: /certs/server-ca.pem
       DB_SSL_CERT: /certs/client-cert.pem
       DB_SSL_KEY: /certs/client-key.pem
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/firebase-admin.json
       # このComposeはローカルのTCP直接接続用。ソケット設定より優先させる。
       INSTANCE_UNIX_SOCKET: ""
     # Cloud SQLのDNS名をパブリックIPへ対応付け、SSLのホスト名検証を維持する。
@@ -40,3 +41,4 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - ../../uttc-c10-yusei-kotsuji-de4d7b-firebase-adminsdk-fbsvc-64e3c5f3fd.json:/run/secrets/firebase-admin.json:ro
