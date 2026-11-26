@@ -3,7 +3,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
@@ -13,9 +13,10 @@ from ..application.users import (
     RegisterUser,
     UserRepositoryUnavailable,
 )
+from ..domain.models import User
+from .errors import ErrorResponse, error_response
 
 
-router = APIRouter()
 bearer = HTTPBearer(auto_error=False, bearerFormat="Firebase ID token")
 
 
@@ -24,37 +25,46 @@ class UserResponse(BaseModel):
     created_at: datetime
 
 
-def error_response(status: int, code: str, message: str) -> JSONResponse:
-    headers = {"WWW-Authenticate": "Bearer"} if status == 401 else None
-    return JSONResponse(
-        status_code=status,
-        content={"error": {"code": code, "message": message, "fields": []}},
-        headers=headers,
-    )
+async def get_current_user(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> User:
+    if credentials is None:
+        raise InvalidIdentityToken
+    register_user: RegisterUser | None = request.app.state.register_user
+    if register_user is None:
+        raise IdentityServiceUnavailable
+    return await register_user.execute(credentials.credentials)
+
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+class AuthenticatedRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request: Request):
+            try:
+                return await handler(request)
+            except InvalidIdentityToken:
+                return error_response(401, "UNAUTHENTICATED", "ログインしてください。")
+            except IdentityServiceUnavailable:
+                return error_response(503, "AUTH_UNAVAILABLE", "現在ログインを確認できません。")
+            except UserRepositoryUnavailable:
+                return error_response(503, "DATABASE_UNAVAILABLE", "ユーザー情報を保存または取得できません。")
+
+        return handle
+
+
+router = APIRouter(route_class=AuthenticatedRoute)
+unauthenticated_response = {"model": ErrorResponse, "description": "Firebase IDトークンが必要"}
 
 
 @router.put(
     "/users/me",
     response_model=UserResponse,
-    responses={401: {"description": "Firebase ID token required"}, 503: {"description": "Service unavailable"}},
+    responses={401: unauthenticated_response, 503: {"model": ErrorResponse, "description": "Service unavailable"}},
 )
-async def put_current_user(
-    request: Request,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
-):
-    register_user: RegisterUser | None = request.app.state.register_user
-
-    try:
-        if credentials is None:
-            raise InvalidIdentityToken
-        if register_user is None:
-            raise IdentityServiceUnavailable
-        user = await register_user.execute(credentials.credentials)
-    except InvalidIdentityToken:
-        return error_response(401, "UNAUTHENTICATED", "ログインしてください。")
-    except IdentityServiceUnavailable:
-        return error_response(503, "AUTH_UNAVAILABLE", "現在ログインを確認できません。")
-    except UserRepositoryUnavailable:
-        return error_response(503, "DATABASE_UNAVAILABLE", "ユーザー情報を保存または取得できません。")
-
+async def put_current_user(user: CurrentUser):
     return {"id": user.id, "created_at": user.created_at}
