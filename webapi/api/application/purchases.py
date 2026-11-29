@@ -16,6 +16,10 @@ class ItemSold(Exception):
     pass
 
 
+class ItemNotInCart(Exception):
+    pass
+
+
 class PurchaseNotFound(Exception):
     pass
 
@@ -32,6 +36,7 @@ class Purchase:
     price_at_purchase: int
     purchased_at: datetime
     shipping_fee_payer: ShippingFeePayer
+    cover_image_url: str | None = None
 
 
 class PurchaseRepository(Protocol):

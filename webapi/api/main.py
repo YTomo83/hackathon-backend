@@ -1,6 +1,7 @@
 """FastAPIの起動設定、ルーターの登録、疎通確認API。"""
 
 # os は環境変数を読むため、asynccontextmanager は起動と終了の処理をまとめるために使う。
+import logging
 import os
 from contextlib import asynccontextmanager
 
@@ -10,20 +11,30 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 # Firebase Admin SDK の初期化と終了、SQLAlchemy のエラー処理に使う。
 from firebase_admin import delete_app, initialize_app
+from google.auth.exceptions import GoogleAuthError
 from sqlalchemy.exc import SQLAlchemyError
 
 # 先頭に「.」が付いた import は、同じ api パッケージ内のコードを読み込む。
+from .application.account_items import AccountItems
+from .application.cart import Cart
 from .application.catalog import BrowseCatalog, PublishItem
 from .application.purchases import Purchases
-from .application.users import RegisterUser
+from .application.users import RegisterUser, UpdateProfile
 from .database import create_db_engine
 from .infrastructure.firebase_identity import FirebaseIdentityVerifier
+from .infrastructure.gcs_item_images import GCSItemImageStorage
+from .infrastructure.mysql_cart import MySQLCartRepository
 from .infrastructure.mysql_catalog import MySQLCatalogRepository
 from .infrastructure.mysql_purchases import MySQLPurchaseRepository
 from .infrastructure.mysql_users import MySQLUserRepository
+from .presentation.account_items import router as account_items_router
+from .presentation.cart import router as cart_router
 from .presentation.catalog import router as catalog_router
 from .presentation.purchases import router as purchases_router
 from .presentation.users import router as users_router
+
+
+logger = logging.getLogger(__name__)
 
 
 # FastAPI が起動時に呼ぶ関数。yield の前で準備し、終了時に残りを実行する。
@@ -35,13 +46,26 @@ async def lifespan(app: FastAPI):
     # None は値が未設定であることを表す。認証の設定がある場合に下で値を入れる。
     app.state.register_user = None
     firebase_app = None
+    image_storage = None
     try:
+        bucket_name = os.environ.get("ITEM_IMAGE_BUCKET", "").strip()
+        if bucket_name:
+            try:
+                image_storage = GCSItemImageStorage(bucket_name)
+            except (GoogleAuthError, OSError) as error:
+                # 画像保存の認証情報が設定されていなくても、写真なしの出品は使える。
+                logger.warning("Item image storage initialization failed: %s", type(error).__name__)
+
         # 商品データを MySQL で読み書きする部品を作り、閲覧と出品の処理で共有する。
         # 公開の商品閲覧は、Firebase の設定が空でも使えるよう先に準備する。
-        catalog_repository = MySQLCatalogRepository(app.state.db)
+        catalog_repository = MySQLCatalogRepository(app.state.db, bucket_name)
         app.state.browse_catalog = BrowseCatalog(catalog_repository)
-        app.state.publish_item = PublishItem(catalog_repository)
-        app.state.purchases = Purchases(MySQLPurchaseRepository(app.state.db))
+        app.state.publish_item = PublishItem(catalog_repository, image_storage)
+        app.state.account_items = AccountItems(catalog_repository)
+        app.state.cart = Cart(MySQLCartRepository(app.state.db, bucket_name))
+        app.state.purchases = Purchases(MySQLPurchaseRepository(app.state.db, bucket_name))
+        user_repository = MySQLUserRepository(app.state.db)
+        app.state.update_profile = UpdateProfile(user_repository)
 
         # 環境変数が未設定なら空文字を使い、strip() で前後の空白を取り除く。
         project_id = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
@@ -50,7 +74,7 @@ async def lifespan(app: FastAPI):
             firebase_app = initialize_app(options={"projectId": project_id, "httpTimeout": 10})
             # トークンの検証で本人を特定し、MySQL でユーザーを取得・登録する処理を組み立てる。
             app.state.register_user = RegisterUser(
-                FirebaseIdentityVerifier(firebase_app), MySQLUserRepository(app.state.db)
+                FirebaseIdentityVerifier(firebase_app), user_repository
             )
 
         # ここまで準備できたら、FastAPI がリクエストの受付を始める。
@@ -59,6 +83,8 @@ async def lifespan(app: FastAPI):
         # サーバー終了時や準備中に例外が起きたとき、作成した Firebase アプリと DB 接続を片付ける。
         if firebase_app is not None:
             delete_app(firebase_app)
+        if image_storage is not None:
+            image_storage.close()
         # await で非同期の終了処理が完了するまで待つ。
         await app.state.db.dispose()
 
@@ -67,6 +93,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 # ルーターは HTTP メソッドとパスを処理関数に結び付ける。
 app.include_router(users_router)
+app.include_router(account_items_router)
+app.include_router(cart_router)
 app.include_router(catalog_router)
 app.include_router(purchases_router)
 
@@ -80,8 +108,8 @@ app.add_middleware(
     ],
     # Cookie などの認証情報を伴う別オリジン通信を許可しない。
     allow_credentials=False,
-    # GET は取得、PUT はユーザー登録・取得、POST は出品と購入に使う。
-    allow_methods=["GET", "PUT", "POST"],
+    # カートの追加と削除では PUT と DELETE を使う。
+    allow_methods=["GET", "PUT", "POST", "PATCH", "DELETE"],
     # Authorization で Firebase の ID トークンを、Content-Type で送信データの形式を伝える。
     allow_headers=["Authorization", "Content-Type"],
 )

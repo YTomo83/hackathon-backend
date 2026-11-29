@@ -20,6 +20,8 @@ class User:
     firebase_uid: str
     id: UUID = field(default_factory=uuid4)
     created_at: datetime | None = None
+    nickname: str | None = None
+    bio: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

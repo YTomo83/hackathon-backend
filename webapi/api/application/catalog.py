@@ -1,14 +1,26 @@
 """カテゴリと商品の閲覧・出品に使うユースケース。"""
 
+import logging
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from ..domain.models import Category, Item, ItemCondition, ItemDraft, ItemStatus, ShippingFeePayer
 
 
+logger = logging.getLogger(__name__)
+
+
 class CatalogUnavailable(Exception):
+    pass
+
+
+class ItemCommitUncertain(CatalogUnavailable):
+    pass
+
+
+class ImageStorageUnavailable(Exception):
     pass
 
 
@@ -30,12 +42,15 @@ class ItemSummary:
     shipping_fee_payer: ShippingFeePayer
     status: ItemStatus
     created_at: datetime
+    cover_image_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class ItemDetail:
     item: Item
     category: Category
+    image_urls: tuple[str, ...] = ()
+    cover_image_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +77,13 @@ class CatalogRepository(Protocol):
 
     async def find_item(self, item_id: UUID) -> ItemDetail | None: ...
 
-    async def insert_item(self, item: Item) -> ItemDetail: ...
+    async def insert_item(self, item: Item, image_keys: tuple[str, ...] = ()) -> ItemDetail: ...
+
+
+class ItemImageStorage(Protocol):
+    async def upload(self, object_key: str, data: bytes) -> None: ...
+
+    async def delete(self, object_key: str) -> None: ...
 
 
 class BrowseCatalog:
@@ -98,9 +119,39 @@ class BrowseCatalog:
 
 
 class PublishItem:
-    def __init__(self, repository: CatalogRepository):
+    def __init__(self, repository: CatalogRepository, image_storage: ItemImageStorage | None = None):
         self.repository = repository
+        self.image_storage = image_storage
 
-    async def execute(self, seller_id: UUID, draft: ItemDraft) -> ItemDetail:
+    async def execute(
+        self, seller_id: UUID, draft: ItemDraft, images: tuple[bytes, ...] = ()
+    ) -> ItemDetail:
         item = Item(seller_id=seller_id, **asdict(draft))
-        return await self.repository.insert_item(item)
+        if not images:
+            return await self.repository.insert_item(item)
+
+        storage = self.image_storage
+        if storage is None:
+            raise ImageStorageUnavailable
+        if not await self.repository.category_exists(item.category_id):
+            raise CategoryNotFound
+
+        attempted_keys = []
+        try:
+            for image in images:
+                object_key = f"items/{item.id}/{uuid4()}.webp"
+                # 書き込み後に応答だけを失う場合に備え、試行したキーも回収対象にする。
+                attempted_keys.append(object_key)
+                await storage.upload(object_key, image)
+            return await self.repository.insert_item(item, tuple(attempted_keys))
+        except ItemCommitUncertain:
+            # DBで保存結果を確認できるまで、成立した出品の画像を消さない。
+            logger.warning("Item image cleanup deferred: item_id=%s", item.id)
+            raise
+        except (ImageStorageUnavailable, CatalogUnavailable, CategoryNotFound):
+            for object_key in attempted_keys:
+                try:
+                    await storage.delete(object_key)
+                except ImageStorageUnavailable:
+                    logger.warning("Item image cleanup failed: object_key=%s", object_key)
+            raise

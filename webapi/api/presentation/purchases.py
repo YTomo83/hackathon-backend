@@ -8,7 +8,9 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import AwareDatetime, BaseModel
 
 from ..application.catalog import ItemNotFound
-from ..application.purchases import ItemSold, OwnItem, Purchase, PurchaseNotFound, Purchases, PurchaseUnavailable
+from ..application.purchases import (
+    ItemNotInCart, ItemSold, OwnItem, Purchase, PurchaseNotFound, Purchases, PurchaseUnavailable,
+)
 from ..domain.models import ShippingFeePayer
 from .errors import ErrorResponse, error_response
 from .users import AuthenticatedRoute, CurrentUser, unauthenticated_response
@@ -29,6 +31,8 @@ class PurchaseRoute(AuthenticatedRoute):
                 return error_response(403, "OWN_ITEM", "自分の出品は購入できません。")
             except ItemSold:
                 return error_response(409, "ITEM_SOLD", "この商品は売り切れです。")
+            except ItemNotInCart:
+                return error_response(409, "ITEM_NOT_IN_CART", "商品をカートに追加してから購入してください。")
             except PurchaseNotFound:
                 return error_response(404, "PURCHASE_NOT_FOUND", "購入情報が見つかりません。")
             except PurchaseUnavailable:
@@ -44,6 +48,7 @@ class PurchaseResponse(BaseModel):
     price_at_purchase: int
     purchased_at: AwareDatetime
     shipping_fee_payer: ShippingFeePayer
+    cover_image_url: str | None = None
 
     @classmethod
     def from_purchase(cls, purchase: Purchase):
@@ -54,6 +59,7 @@ class PurchaseResponse(BaseModel):
             price_at_purchase=purchase.price_at_purchase,
             purchased_at=purchase.purchased_at,
             shipping_fee_payer=purchase.shipping_fee_payer,
+            cover_image_url=purchase.cover_image_url,
         )
 
 
@@ -71,7 +77,8 @@ common_responses = {401: unauthenticated_response, 422: {"model": ErrorResponse}
 @router.post(
     "/items/{item_id}/purchase", status_code=201, response_model=PurchaseResponse,
     responses={**common_responses, 200: {"model": PurchaseResponse}, 403: {"model": ErrorResponse},
-               404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+               404: {"model": ErrorResponse},
+               409: {"model": ErrorResponse, "description": "売り切れ、または本人のカートに商品がない"}},
 )
 async def confirm_purchase(item_id: UUID, user: CurrentUser, purchases: PurchaseUseCases, response: Response):
     purchase, created = await purchases.confirm(item_id, user.id)
