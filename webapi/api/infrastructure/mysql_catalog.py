@@ -1,7 +1,7 @@
 """カテゴリ・商品をMySQLから読み取り、出品を保存するアダプター。"""
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from uuid import UUID
@@ -10,16 +10,36 @@ from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from ..application.catalog import CatalogUnavailable, CategoryNotFound, ItemCursor, ItemDetail, ItemSummary
+from ..application.account_items import AccountItemCursor, ItemCollection
+from ..application.catalog import (
+    CatalogUnavailable, CategoryNotFound, ItemCommitUncertain, ItemCursor, ItemDetail, ItemNotFound, ItemSummary,
+)
 from ..domain.models import Category, Item
+from .gcs_item_images import public_item_image_url
 
 
 logger = logging.getLogger(__name__)
 
 
+def item_summary_from_row(row: RowMapping, image_bucket: str) -> ItemSummary:
+    return ItemSummary(
+        id=UUID(row["id"]),
+        title=row["title"],
+        category=Category(row["category_id"], row["category_code"], row["category_name"]),
+        price=row["price"],
+        item_condition=row["item_condition"],
+        shipping_fee_payer=row["shipping_fee_payer"],
+        status=row["status"],
+        # MySQLのDATETIMEはタイムゾーンを持たないため、保存時のUTCを明示する。
+        created_at=row["created_at"].replace(tzinfo=UTC),
+        cover_image_url=public_item_image_url(image_bucket, row["cover_image_key"]),
+    )
+
+
 class MySQLCatalogRepository:
-    def __init__(self, engine: AsyncEngine):
+    def __init__(self, engine: AsyncEngine, image_bucket: str = ""):
         self.engine = engine
+        self.image_bucket = image_bucket
 
     async def _read(
         self, statement: str, parameters: dict[str, object] | None = None
@@ -61,40 +81,87 @@ class MySQLCatalogRepository:
         rows = await self._read(f"""
             SELECT i.id, i.title, i.category_id, c.code AS category_code,
                    c.name AS category_name, i.price, i.item_condition,
-                   i.shipping_fee_payer, i.status, i.created_at
+                   i.shipping_fee_payer, i.status, i.created_at, cover.object_key AS cover_image_key
             FROM items AS i JOIN categories AS c ON c.id = i.category_id
+            LEFT JOIN item_images AS cover ON cover.item_id = i.id AND cover.`position` = 1
             WHERE {where}
             ORDER BY i.created_at DESC, i.id DESC
             LIMIT :limit
         """, parameters)
-        return [
-            ItemSummary(
-                id=UUID(row["id"]),
-                title=row["title"],
-                category=Category(row["category_id"], row["category_code"], row["category_name"]),
-                price=row["price"],
-                item_condition=row["item_condition"],
-                shipping_fee_payer=row["shipping_fee_payer"],
-                status=row["status"],
-                # MySQLのDATETIMEはタイムゾーンを持たないため、保存時のUTCを明示する。
-                created_at=row["created_at"].replace(tzinfo=UTC),
-            )
-            for row in rows
-        ]
+        return [item_summary_from_row(row, self.image_bucket) for row in rows]
+
+    async def list_account_items(
+        self, user_id: UUID, collection: ItemCollection, limit: int, cursor: AccountItemCursor | None
+    ) -> list[tuple[ItemSummary, datetime]]:
+        # 差し込むSQLの断片は一覧種別ごとの固定値。利用者とカーソルはバインドする。
+        price = "i.price"
+        match collection:
+            case "history":
+                join = "JOIN item_views AS v ON v.item_id = i.id"
+                owner, activity_at, item_id = "v.user_id", "v.viewed_at", "v.item_id"
+            case "purchases":
+                join = "JOIN purchases AS p ON p.item_id = i.id"
+                owner, activity_at, item_id = "p.buyer_id", "p.purchased_at", "p.item_id"
+                price = "p.price_at_purchase"
+            case "listings":
+                join = ""
+                owner, activity_at, item_id = "i.seller_id", "i.created_at", "i.id"
+
+        conditions = [f"{owner} = :user_id"]
+        parameters: dict[str, object] = {"user_id": str(user_id), "limit": limit}
+        if cursor is not None:
+            conditions.append(f"({activity_at} < :at OR ({activity_at} = :at AND {item_id} < :item_id))")
+            parameters["at"] = cursor.activity_at.replace(tzinfo=None)
+            parameters["item_id"] = str(cursor.item_id)
+        where = " AND ".join(conditions)
+
+        rows = await self._read(f"""
+            SELECT i.id, i.title, i.category_id, c.code AS category_code, c.name AS category_name,
+                   {price} AS price, i.item_condition, i.shipping_fee_payer, i.status, i.created_at,
+                   {activity_at} AS activity_at, cover.object_key AS cover_image_key
+            FROM items AS i {join} JOIN categories AS c ON c.id = i.category_id
+            LEFT JOIN item_images AS cover ON cover.item_id = i.id AND cover.`position` = 1
+            WHERE {where}
+            ORDER BY {activity_at} DESC, {item_id} DESC
+            LIMIT :limit
+        """, parameters)
+        return [(item_summary_from_row(row, self.image_bucket), row["activity_at"].replace(tzinfo=UTC)) for row in rows]
+
+    async def record_view(self, user_id: UUID, item_id: UUID) -> None:
+        parameters = {"user_id": str(user_id), "item_id": str(item_id)}
+        try:
+            async with self.engine.begin() as connection:
+                result = await connection.execute(
+                    text("SELECT id FROM items WHERE id = :item_id FOR SHARE"), parameters,
+                )
+                if result.scalar_one_or_none() is None:
+                    raise ItemNotFound
+                await connection.execute(text("""
+                    INSERT INTO item_views (user_id, item_id, viewed_at)
+                    VALUES (:user_id, :item_id, UTC_TIMESTAMP(6))
+                    ON DUPLICATE KEY UPDATE viewed_at = GREATEST(viewed_at, UTC_TIMESTAMP(6))
+                """), parameters)
+        except SQLAlchemyError as error:
+            logger.warning("Item view storage unavailable: %s", type(error).__name__)
+            raise CatalogUnavailable from error
 
     async def find_item(self, item_id: UUID) -> ItemDetail | None:
         rows = await self._read("""
             SELECT i.id, i.seller_id, i.category_id, c.code AS category_code,
                    c.name AS category_name, i.title, i.description, i.price,
                    i.item_condition, i.ship_from_prefecture_code, i.shipping_days_max,
-                   i.shipping_fee_payer, i.shipping_method, i.status, i.created_at
+                   i.shipping_fee_payer, i.shipping_method, i.status, i.created_at,
+                   photo.object_key, photo.`position` AS photo_position
             FROM items AS i JOIN categories AS c ON c.id = i.category_id
+            LEFT JOIN item_images AS photo ON photo.item_id = i.id
             WHERE i.id = :id
+            ORDER BY photo.`position`
         """, {"id": str(item_id)})
         if not rows:
             return None
 
         row = rows[0]
+        cover_key = row["object_key"] if row["photo_position"] == 1 else None
         return ItemDetail(
             item=Item(
                 id=UUID(row["id"]),
@@ -112,9 +179,15 @@ class MySQLCatalogRepository:
                 created_at=row["created_at"].replace(tzinfo=UTC),
             ),
             category=Category(row["category_id"], row["category_code"], row["category_name"]),
+            image_urls=self._image_urls(photo["object_key"] for photo in rows),
+            cover_image_url=public_item_image_url(self.image_bucket, cover_key),
         )
 
-    async def insert_item(self, item: Item) -> ItemDetail:
+    def _image_urls(self, object_keys: Iterable[str | None]) -> tuple[str, ...]:
+        return tuple(url for key in object_keys if (url := public_item_image_url(self.image_bucket, key)) is not None)
+
+    async def insert_item(self, item: Item, image_keys: tuple[str, ...] = ()) -> ItemDetail:
+        detail = None
         try:
             async with self.engine.begin() as connection:
                 # 商品を保存するまで、選択されたカテゴリの削除や変更を防ぐ。
@@ -146,10 +219,37 @@ class MySQLCatalogRepository:
                         "created_at": created_at.replace(tzinfo=None),
                     },
                 )
-                return ItemDetail(
+                if image_keys:
+                    await connection.execute(text("""
+                        INSERT INTO item_images (item_id, `position`, object_key, created_at)
+                        VALUES (:item_id, :position, :object_key, :created_at)
+                    """), [
+                        {
+                            "item_id": str(item.id),
+                            "position": position,
+                            "object_key": object_key,
+                            "created_at": created_at.replace(tzinfo=None),
+                        }
+                        for position, object_key in enumerate(image_keys, start=1)
+                    ])
+                image_urls = self._image_urls(image_keys)
+                detail = ItemDetail(
                     item=replace(item, created_at=created_at),
                     category=Category(category["id"], category["code"], category["name"]),
+                    image_urls=image_urls,
+                    cover_image_url=image_urls[0] if image_urls else None,
                 )
+            return detail
         except SQLAlchemyError as error:
             logger.warning("Catalog write unavailable: %s", type(error).__name__)
+            if image_keys and detail is not None:
+                # COMMITの応答を失った場合、別接続のロック読み取りで元の処理の確定を待つ。
+                try:
+                    rows = await self._read(
+                        "SELECT id FROM items WHERE id = :id FOR SHARE", {"id": str(item.id)}
+                    )
+                except CatalogUnavailable as read_error:
+                    raise ItemCommitUncertain from read_error
+                if rows:
+                    return detail
             raise CatalogUnavailable from error
