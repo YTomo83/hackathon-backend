@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from ..application.account_items import AccountItemCursor, ItemCollection
 from ..application.catalog import (
     CatalogUnavailable, CategoryNotFound, ItemCommitUncertain, ItemCursor, ItemDetail, ItemNotFound, ItemSummary,
+    normalize_search_text,
 )
 from ..domain.models import Category, Item
 from .gcs_item_images import public_item_image_url
@@ -56,14 +57,74 @@ class MySQLCatalogRepository:
         rows = await self._read("SELECT id, code, name FROM categories ORDER BY id ASC")
         return [Category(row["id"], row["code"], row["name"]) for row in rows]
 
+    async def list_categories_with_listings(self) -> list[Category]:
+        rows = await self._read("""
+            SELECT c.id, c.code, c.name
+            FROM categories AS c
+            WHERE EXISTS (
+                SELECT 1 FROM items AS i WHERE i.category_id = c.id AND i.status = 'listed'
+            )
+        """)
+        return [Category(row["id"], row["code"], row["name"]) for row in rows]
+
+    async def recent_viewed_category_codes(self, user_id: UUID, limit: int) -> list[str]:
+        rows = await self._read("""
+            SELECT c.code
+            FROM item_views AS v
+            JOIN items AS i ON i.id = v.item_id
+            JOIN categories AS c ON c.id = i.category_id
+            WHERE v.user_id = :user_id
+            ORDER BY v.viewed_at DESC, v.item_id DESC
+            LIMIT :limit
+        """, {"user_id": str(user_id), "limit": limit})
+        return [row["code"] for row in reversed(rows)]
+
     async def category_exists(self, category_id: int) -> bool:
         rows = await self._read(
             "SELECT id FROM categories WHERE id = :category_id", {"category_id": category_id}
         )
         return bool(rows)
 
+    async def find_item_category_code(self, item_id: UUID) -> str | None:
+        rows = await self._read("""
+            SELECT c.code
+            FROM items AS i JOIN categories AS c ON c.id = i.category_id
+            WHERE i.id = :item_id
+        """, {"item_id": str(item_id)})
+        return rows[0]["code"] if rows else None
+
+    async def list_latest_listed_items_by_category(
+        self, category_codes: tuple[str, ...],
+    ) -> dict[str, ItemSummary]:
+        if not category_codes:
+            return {}
+
+        parameters = {f"category_code_{index}": code for index, code in enumerate(category_codes)}
+        placeholders = ", ".join(f":{key}" for key in parameters)
+        # カテゴリごとに出品中の最新1点を選んでから、カードに使う写真を結合する。
+        rows = await self._read(f"""
+            WITH ranked_items AS (
+                SELECT i.id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY i.category_id ORDER BY i.created_at DESC, i.id DESC
+                       ) AS item_rank
+                FROM items AS i JOIN categories AS c ON c.id = i.category_id
+                WHERE i.status = 'listed' AND c.code IN ({placeholders})
+            )
+            SELECT i.id, i.title, i.category_id, c.code AS category_code,
+                   c.name AS category_name, i.price, i.item_condition,
+                   i.shipping_fee_payer, i.status, i.created_at, cover.object_key AS cover_image_key
+            FROM ranked_items AS ranked
+            JOIN items AS i ON i.id = ranked.id
+            JOIN categories AS c ON c.id = i.category_id
+            LEFT JOIN item_images AS cover ON cover.item_id = i.id AND cover.`position` = 1
+            WHERE ranked.item_rank = 1
+        """, parameters)
+        return {row["category_code"]: item_summary_from_row(row, self.image_bucket) for row in rows}
+
     async def list_listed_items(
-        self, category_id: int | None, limit: int, cursor: ItemCursor | None
+        self, category_id: int | None, limit: int, cursor: ItemCursor | None,
+        *, search_terms: tuple[str, ...] = (),
     ) -> list[ItemSummary]:
         # SQLに加えるのは固定の条件式だけ。リクエストの値はパラメーターで渡す。
         conditions = ["i.status = 'listed'"]
@@ -76,6 +137,13 @@ class MySQLCatalogRepository:
             conditions.append("(i.created_at < :created_at OR (i.created_at = :created_at AND i.id < :id))")
             parameters["created_at"] = cursor.created_at.replace(tzinfo=None)
             parameters["id"] = str(cursor.item_id)
+
+        for index, term in enumerate(search_terms):
+            key = f"search_term_{index}"
+            # 正規化後の文字列を、そのまま部分一致で比較する。
+            needle = f"CAST(:{key} AS BINARY)"
+            conditions.append(f"(LOCATE({needle}, i.search_title) > 0 OR LOCATE({needle}, c.search_name) > 0)")
+            parameters[key] = term
 
         where = " AND ".join(conditions)
         rows = await self._read(f"""
@@ -203,11 +271,11 @@ class MySQLCatalogRepository:
                 await connection.execute(
                     text("""
                         INSERT INTO items (
-                            id, seller_id, category_id, title, description, price, item_condition,
+                            id, seller_id, category_id, title, search_title, description, price, item_condition,
                             ship_from_prefecture_code, shipping_days_max, shipping_fee_payer,
                             shipping_method, status, created_at
                         ) VALUES (
-                            :id, :seller_id, :category_id, :title, :description, :price, :item_condition,
+                            :id, :seller_id, :category_id, :title, :search_title, :description, :price, :item_condition,
                             :ship_from_prefecture_code, :shipping_days_max, :shipping_fee_payer,
                             :shipping_method, :status, :created_at
                         )
@@ -216,6 +284,7 @@ class MySQLCatalogRepository:
                         **asdict(item),
                         "id": str(item.id),
                         "seller_id": str(item.seller_id),
+                        "search_title": normalize_search_text(item.title),
                         "created_at": created_at.replace(tzinfo=None),
                     },
                 )

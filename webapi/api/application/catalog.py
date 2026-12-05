@@ -4,6 +4,7 @@ import logging
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Protocol
+from unicodedata import normalize
 from uuid import UUID, uuid4
 
 from ..domain.models import Category, Item, ItemCondition, ItemDraft, ItemStatus, ShippingFeePayer
@@ -72,7 +73,8 @@ class CatalogRepository(Protocol):
     async def category_exists(self, category_id: int) -> bool: ...
 
     async def list_listed_items(
-        self, category_id: int | None, limit: int, cursor: ItemCursor | None
+        self, category_id: int | None, limit: int, cursor: ItemCursor | None,
+        *, search_terms: tuple[str, ...] = (),
     ) -> list[ItemSummary]: ...
 
     async def find_item(self, item_id: UUID) -> ItemDetail | None: ...
@@ -86,6 +88,10 @@ class ItemImageStorage(Protocol):
     async def delete(self, object_key: str) -> None: ...
 
 
+def normalize_search_text(text: str) -> str:
+    return normalize("NFKC", text).lower()
+
+
 class BrowseCatalog:
     def __init__(self, repository: CatalogRepository):
         self.repository = repository
@@ -94,10 +100,11 @@ class BrowseCatalog:
         return await self.repository.list_categories()
 
     async def list_items(
-        self, category_id: int | None, limit: int, cursor: ItemCursor | None
+        self, category_id: int | None, limit: int, cursor: ItemCursor | None,
+        *, search_terms: tuple[str, ...] = (),
     ) -> ItemPage:
         # 1件多く取得して、次のページがあるかを判定する。
-        rows = await self.repository.list_listed_items(category_id, limit + 1, cursor)
+        rows = await self.repository.list_listed_items(category_id, limit + 1, cursor, search_terms=search_terms)
         # 商品が空の場合だけ、存在しないカテゴリと出品0件のカテゴリを区別する。
         if not rows and category_id is not None:
             if not await self.repository.category_exists(category_id):

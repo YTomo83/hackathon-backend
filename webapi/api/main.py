@@ -18,11 +18,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from .application.account_items import AccountItems
 from .application.cart import Cart
 from .application.catalog import BrowseCatalog, PublishItem
+from .application.co_viewed_items import CoViewedItems
 from .application.purchases import Purchases
+from .application.recommendations import Recommendations, RecommendationUnavailable
 from .application.users import RegisterUser, UpdateProfile
 from .database import create_db_engine
+from .infrastructure.co_viewed_rules import load_co_viewed_rules
 from .infrastructure.firebase_identity import FirebaseIdentityVerifier
 from .infrastructure.gcs_item_images import GCSItemImageStorage
+from .infrastructure.lightgbm_recommendations import LightGBMCategoryPredictor
 from .infrastructure.mysql_cart import MySQLCartRepository
 from .infrastructure.mysql_catalog import MySQLCatalogRepository
 from .infrastructure.mysql_purchases import MySQLPurchaseRepository
@@ -31,6 +35,7 @@ from .presentation.account_items import router as account_items_router
 from .presentation.cart import router as cart_router
 from .presentation.catalog import router as catalog_router
 from .presentation.purchases import router as purchases_router
+from .presentation.recommendations import router as recommendations_router
 from .presentation.users import router as users_router
 
 
@@ -60,8 +65,15 @@ async def lifespan(app: FastAPI):
         # 公開の商品閲覧は、Firebase の設定が空でも使えるよう先に準備する。
         catalog_repository = MySQLCatalogRepository(app.state.db, bucket_name)
         app.state.browse_catalog = BrowseCatalog(catalog_repository)
+        app.state.co_viewed_items = CoViewedItems(catalog_repository, load_co_viewed_rules())
         app.state.publish_item = PublishItem(catalog_repository, image_storage)
         app.state.account_items = AccountItems(catalog_repository)
+        predictor = None
+        try:
+            predictor = LightGBMCategoryPredictor.load()
+        except RecommendationUnavailable as error:
+            logger.warning("Recommendation model initialization failed: %s", error)
+        app.state.recommendations = Recommendations(catalog_repository, predictor)
         app.state.cart = Cart(MySQLCartRepository(app.state.db, bucket_name))
         app.state.purchases = Purchases(MySQLPurchaseRepository(app.state.db, bucket_name))
         user_repository = MySQLUserRepository(app.state.db)
@@ -97,6 +109,7 @@ app.include_router(account_items_router)
 app.include_router(cart_router)
 app.include_router(catalog_router)
 app.include_router(purchases_router)
+app.include_router(recommendations_router)
 
 # CORS は、React の画面と API のオリジン（通信方式・ホスト・ポート）が異なるときの通信許可を設定する。
 app.add_middleware(

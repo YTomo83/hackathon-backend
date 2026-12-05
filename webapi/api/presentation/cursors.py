@@ -18,8 +18,9 @@ class InvalidCursor(Exception):
     pass
 
 
-def encode_cursor_payload(payload: BaseModel) -> str:
-    return urlsafe_b64encode(payload.model_dump_json().encode()).decode().rstrip("=")
+def encode_cursor_payload(payload: BaseModel, *, exclude_defaults: bool = False) -> str:
+    data = payload.model_dump_json(exclude_defaults=exclude_defaults)
+    return urlsafe_b64encode(data.encode()).decode().rstrip("=")
 
 
 def decode_cursor_payload(token: str, model: type[Payload]) -> Payload:

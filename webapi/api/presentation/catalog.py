@@ -1,12 +1,14 @@
 """カテゴリ・商品の公開閲覧と認証付きの出品API。"""
 
+from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator
 from dataclasses import asdict
+from hashlib import sha256
 from typing import Annotated
 from uuid import UUID
 
 from anyio import CapacityLimiter, to_thread
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
@@ -25,7 +27,9 @@ from ..application.catalog import (
     ItemDetail,
     ItemNotFound,
     PublishItem,
+    normalize_search_text,
 )
+from ..application.co_viewed_items import CoViewedItems
 from ..domain.models import (
     MAX_CATEGORY_ID,
     MAX_ITEM_PRICE,
@@ -62,17 +66,23 @@ class CursorPayload(BaseModel):
     created_at: AwareDatetime
     item_id: UUID
     category_id: Annotated[int, Field(ge=1, le=MAX_CATEGORY_ID)] | None
+    search_key: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{43}$")] | None = None
 
 
-def encode_cursor(cursor: ItemCursor | None) -> str | None:
+def encode_cursor(cursor: ItemCursor | None, search_key: str | None) -> str | None:
     if cursor is None:
         return None
-    return encode_cursor_payload(CursorPayload(**asdict(cursor)))
+    payload = CursorPayload(**asdict(cursor), search_key=search_key)
+    return encode_cursor_payload(payload, exclude_defaults=True)
 
 
-def decode_cursor(token: str, category_id: int | None) -> ItemCursor:
+def decode_cursor(token: str, category_id: int | None, search_key: str | None) -> ItemCursor:
     payload = decode_cursor_payload(token, CursorPayload)
-    if not valid_cursor_timestamp(payload.created_at) or payload.category_id != category_id:
+    if (
+        not valid_cursor_timestamp(payload.created_at)
+        or payload.category_id != category_id
+        or payload.search_key != search_key
+    ):
         raise InvalidCursor
     return ItemCursor(payload.created_at, payload.item_id, payload.category_id)
 
@@ -98,6 +108,10 @@ class ItemSummaryResponse(BaseModel):
 class ItemsResponse(BaseModel):
     items: list[ItemSummaryResponse]
     next_cursor: str | None
+
+
+class CoViewedItemsResponse(BaseModel):
+    items: list[ItemSummaryResponse]
 
 
 class ItemDetailResponse(ItemSummaryResponse):
@@ -238,7 +252,7 @@ class CatalogRoute(AuthenticatedRoute):
                 return error_response(503, "IMAGE_STORAGE_UNAVAILABLE", "写真を保存できませんでした。")
             except InvalidCursor:
                 return validation_error([
-                    ErrorField(field="cursor", message="同じカテゴリ条件で取得したカーソルを指定してください。")
+                    ErrorField(field="cursor", message="同じ検索語とカテゴリで取得したカーソルを指定してください。")
                 ])
             except CategoryNotFound:
                 return validation_error([
@@ -272,6 +286,13 @@ def get_catalog(request: Request) -> BrowseCatalog:
 Catalog = Annotated[BrowseCatalog, Depends(get_catalog)]
 
 
+def get_co_viewed_items(request: Request) -> CoViewedItems:
+    return request.app.state.co_viewed_items
+
+
+CoViewed = Annotated[CoViewedItems, Depends(get_co_viewed_items)]
+
+
 def get_publish_item(request: Request) -> PublishItem:
     return request.app.state.publish_item
 
@@ -299,10 +320,17 @@ async def list_items(
     category_id: Annotated[int | None, Query(ge=1, le=MAX_CATEGORY_ID)] = None,
     limit: PageLimit = 20,
     cursor: CursorQuery = None,
+    q: Annotated[str | None, Query(max_length=200, description="商品名・カテゴリ名の検索語")] = None,
 ):
-    page_cursor = decode_cursor(cursor, category_id) if cursor is not None else None
-    page = await catalog.list_items(category_id, limit, page_cursor)
-    return {"items": page.items, "next_cursor": encode_cursor(page.next_cursor)}
+    search_terms = tuple(normalize_search_text(q).split()) if q else ()
+    search_key = None
+    if search_terms:
+        # 長い検索語もカーソルの長さ上限に収まるよう、固定長のハッシュを持たせる。
+        digest = sha256(" ".join(search_terms).encode()).digest()
+        search_key = urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    page_cursor = decode_cursor(cursor, category_id, search_key) if cursor is not None else None
+    page = await catalog.list_items(category_id, limit, page_cursor, search_terms=search_terms)
+    return {"items": page.items, "next_cursor": encode_cursor(page.next_cursor, search_key)}
 
 
 @router.post(
@@ -367,3 +395,18 @@ async def create_item(
 async def get_item(item_id: UUID, catalog: Catalog):
     detail = await catalog.get_item(item_id)
     return item_detail_data(detail)
+
+
+@router.get(
+    "/items/{item_id}/co-viewed",
+    response_model=CoViewedItemsResponse,
+    responses={
+        404: {"model": ErrorResponse, "description": "商品が見つからない"},
+        422: validation_response,
+    },
+    summary="一緒に閲覧されやすいカテゴリの出品中商品を取得する",
+)
+async def get_item_co_viewed(item_id: UUID, co_viewed: CoViewed, response: Response):
+    items = await co_viewed.list_items(item_id)
+    response.headers["Cache-Control"] = "no-store"
+    return {"items": items}
