@@ -52,6 +52,7 @@ class ItemDetail:
     category: Category
     image_urls: tuple[str, ...] = ()
     cover_image_url: str | None = None
+    seller_nickname: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

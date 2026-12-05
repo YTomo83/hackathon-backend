@@ -215,12 +215,13 @@ class MySQLCatalogRepository:
 
     async def find_item(self, item_id: UUID) -> ItemDetail | None:
         rows = await self._read("""
-            SELECT i.id, i.seller_id, i.category_id, c.code AS category_code,
+            SELECT i.id, i.seller_id, seller.nickname AS seller_nickname, i.category_id, c.code AS category_code,
                    c.name AS category_name, i.title, i.description, i.price,
                    i.item_condition, i.ship_from_prefecture_code, i.shipping_days_max,
                    i.shipping_fee_payer, i.shipping_method, i.status, i.created_at,
                    photo.object_key, photo.`position` AS photo_position
             FROM items AS i JOIN categories AS c ON c.id = i.category_id
+            LEFT JOIN users AS seller ON seller.id = i.seller_id
             LEFT JOIN item_images AS photo ON photo.item_id = i.id
             WHERE i.id = :id
             ORDER BY photo.`position`
@@ -249,6 +250,7 @@ class MySQLCatalogRepository:
             category=Category(row["category_id"], row["category_code"], row["category_name"]),
             image_urls=self._image_urls(photo["object_key"] for photo in rows),
             cover_image_url=public_item_image_url(self.image_bucket, cover_key),
+            seller_nickname=row["seller_nickname"],
         )
 
     def _image_urls(self, object_keys: Iterable[str | None]) -> tuple[str, ...]:

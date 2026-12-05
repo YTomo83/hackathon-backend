@@ -21,7 +21,7 @@ from .application.catalog import BrowseCatalog, PublishItem
 from .application.co_viewed_items import CoViewedItems
 from .application.purchases import Purchases
 from .application.recommendations import Recommendations, RecommendationUnavailable
-from .application.users import RegisterUser, UpdateProfile
+from .application.users import GetPublicProfile, RegisterUser, UpdateProfile
 from .database import create_db_engine
 from .infrastructure.co_viewed_rules import load_co_viewed_rules
 from .infrastructure.firebase_identity import FirebaseIdentityVerifier
@@ -29,11 +29,14 @@ from .infrastructure.gcs_item_images import GCSItemImageStorage
 from .infrastructure.lightgbm_recommendations import LightGBMCategoryPredictor
 from .infrastructure.mysql_cart import MySQLCartRepository
 from .infrastructure.mysql_catalog import MySQLCatalogRepository
+from .infrastructure.mysql_chat import MySQLChatRepository
 from .infrastructure.mysql_purchases import MySQLPurchaseRepository
 from .infrastructure.mysql_users import MySQLUserRepository
 from .presentation.account_items import router as account_items_router
 from .presentation.cart import router as cart_router
 from .presentation.catalog import router as catalog_router
+from .presentation.chat import router as chat_router
+from .presentation.public_profiles import router as public_profiles_router
 from .presentation.purchases import router as purchases_router
 from .presentation.recommendations import router as recommendations_router
 from .presentation.users import router as users_router
@@ -75,8 +78,10 @@ async def lifespan(app: FastAPI):
             logger.warning("Recommendation model initialization failed: %s", error)
         app.state.recommendations = Recommendations(catalog_repository, predictor)
         app.state.cart = Cart(MySQLCartRepository(app.state.db, bucket_name))
+        app.state.chat = MySQLChatRepository(app.state.db)
         app.state.purchases = Purchases(MySQLPurchaseRepository(app.state.db, bucket_name))
         user_repository = MySQLUserRepository(app.state.db)
+        app.state.get_public_profile = GetPublicProfile(user_repository)
         app.state.update_profile = UpdateProfile(user_repository)
 
         # 環境変数が未設定なら空文字を使い、strip() で前後の空白を取り除く。
@@ -105,9 +110,11 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 # ルーターは HTTP メソッドとパスを処理関数に結び付ける。
 app.include_router(users_router)
+app.include_router(public_profiles_router)
 app.include_router(account_items_router)
 app.include_router(cart_router)
 app.include_router(catalog_router)
+app.include_router(chat_router)
 app.include_router(purchases_router)
 app.include_router(recommendations_router)
 

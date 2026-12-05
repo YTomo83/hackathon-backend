@@ -6,7 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from ..application.users import ProfileChanges, UserRepositoryUnavailable
+from ..application.users import ProfileChanges, PublicProfile, UserRepositoryUnavailable
 from ..domain.models import User
 
 
@@ -16,6 +16,20 @@ logger = logging.getLogger(__name__)
 class MySQLUserRepository:
     def __init__(self, engine: AsyncEngine):
         self.engine = engine
+
+    async def find_public_profile(self, user_id: UUID) -> PublicProfile | None:
+        try:
+            async with self.engine.connect() as connection:
+                result = await connection.execute(
+                    text("SELECT id, nickname, bio FROM users WHERE id = :id"), {"id": str(user_id)},
+                )
+                row = result.mappings().one_or_none()
+                if row is None:
+                    return None
+                return PublicProfile(UUID(row["id"]), row["nickname"], row["bio"])
+        except SQLAlchemyError as error:
+            logger.warning("User storage unavailable: %s", type(error).__name__)
+            raise UserRepositoryUnavailable from error
 
     async def get_or_create(self, user: User) -> User:
         try:
