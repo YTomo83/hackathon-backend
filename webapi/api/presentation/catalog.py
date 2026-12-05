@@ -116,6 +116,7 @@ class CoViewedItemsResponse(BaseModel):
 
 class ItemDetailResponse(ItemSummaryResponse):
     seller_id: UUID
+    seller_nickname: str | None = None
     description: str
     ship_from_prefecture_code: int
     shipping_days_max: ShippingDaysMax
@@ -301,6 +302,7 @@ def item_detail_data(detail: ItemDetail):
     return {
         **asdict(detail.item), "category": detail.category,
         "cover_image_url": detail.cover_image_url, "image_urls": detail.image_urls,
+        "seller_nickname": detail.seller_nickname,
     }
 
 
@@ -380,7 +382,7 @@ async def create_item(
         return error_response(415, "UNSUPPORTED_MEDIA_TYPE", "出品データの送信形式に対応していません。")
 
     detail = await publish_item.execute(user.id, ItemDraft(**payload.model_dump()), images)
-    return item_detail_data(detail)
+    return {**item_detail_data(detail), "seller_nickname": user.nickname}
 
 
 @router.get(
