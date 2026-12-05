@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "rule_version": "merrec-co-view-v2",
+  "source": {
+    "dataset": "mercari-us/merrec",
+    "url": "https://huggingface.co/datasets/mercari-us/merrec",
+    "license": "CC BY-NC 4.0",
+    "license_url": "https://creativecommons.org/licenses/by-nc/4.0/"
+  },
+  "rules_by_source_category": {
+    "basses": [
+      {
+        "category_code": "guitar-amps",
+        "lift": 5.551069942540122,
+        "co_view_sessions": 15
+      },
+      {
+        "category_code": "guitars",
+        "lift": 4.124277606224231,
+        "co_view_sessions": 64
+      }
+    ],
+    "drums-percussion": [
+      {
+        "category_code": "dtm",
+        "lift": 1.6845400698979283,
+        "co_view_sessions": 13
+      }
+    ],
+    "dtm": [
+      {
+        "category_code": "synthesizers",
+        "lift": 7.432223183391003,
+        "co_view_sessions": 23
+      },
+      {
+        "category_code": "other-instruments",
+        "lift": 5.596653943566511,
+        "co_view_sessions": 21
+      },
+      {
+        "category_code": "drums-percussion",
+        "lift": 1.6845400698979283,
+        "co_view_sessions": 13
+      }
+    ],
+    "guitar-accessories": [
+      {
+        "category_code": "guitars",
+        "lift": 2.821268079000038,
+        "co_view_sessions": 65
+      },
+      {
+        "category_code": "guitar-amps",
+        "lift": 2.7418343175524638,
+        "co_view_sessions": 11
+      },
+      {
+        "category_code": "guitar-effects",
+        "lift": 1.55127127002419,
+        "co_view_sessions": 10
+      }
+    ],
+    "guitar-amps": [
+      {
+        "category_code": "basses",
+        "lift": 5.551069942540122,
+        "co_view_sessions": 15
+      },
+      {
+        "category_code": "guitars",
+        "lift": 3.4948748040607636,
+        "co_view_sessions": 57
+      },
+      {
+        "category_code": "guitar-effects",
+        "lift": 3.0679025019798787,
+        "co_view_sessions": 14
+      },
+      {
+        "category_code": "guitar-accessories",
+        "lift": 2.7418343175524638,
+        "co_view_sessions": 11
+      }
+    ],
+    "guitar-effects": [
+      {
+        "category_code": "guitar-amps",
+        "lift": 3.0679025019798787,
+        "co_view_sessions": 14
+      },
+      {
+        "category_code": "guitar-accessories",
+        "lift": 1.55127127002419,
+        "co_view_sessions": 10
+      }
+    ],
+    "guitars": [
+      {
+        "category_code": "basses",
+        "lift": 4.124277606224231,
+        "co_view_sessions": 64
+      },
+      {
+        "category_code": "guitar-amps",
+        "lift": 3.4948748040607636,
+        "co_view_sessions": 57
+      },
+      {
+        "category_code": "racks-cases",
+        "lift": 3.186097339943494,
+        "co_view_sessions": 28
+      },
+      {
+        "category_code": "guitar-accessories",
+        "lift": 2.821268079000038,
+        "co_view_sessions": 65
+      },
+      {
+        "category_code": "ukuleles",
+        "lift": 1.7421517474567871,
+        "co_view_sessions": 28
+      }
+    ],
+    "other-instruments": [
+      {
+        "category_code": "dtm",
+        "lift": 5.596653943566511,
+        "co_view_sessions": 21
+      }
+    ],
+    "racks-cases": [
+      {
+        "category_code": "guitars",
+        "lift": 3.186097339943494,
+        "co_view_sessions": 28
+      }
+    ],
+    "synthesizers": [
+      {
+        "category_code": "dtm",
+        "lift": 7.432223183391003,
+        "co_view_sessions": 23
+      }
+    ],
+    "ukuleles": [
+      {
+        "category_code": "guitars",
+        "lift": 1.7421517474567871,
+        "co_view_sessions": 28
+      }
+    ]
+  }
+}
