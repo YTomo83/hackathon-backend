@@ -3,7 +3,7 @@
 import logging
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 from unicodedata import normalize
 from uuid import UUID, uuid4
 
@@ -21,7 +21,15 @@ class ItemCommitUncertain(CatalogUnavailable):
     pass
 
 
-class ImageStorageUnavailable(Exception):
+class ItemStorageUnavailable(Exception):
+    pass
+
+
+class ImageStorageUnavailable(ItemStorageUnavailable):
+    pass
+
+
+class AudioStorageUnavailable(ItemStorageUnavailable):
     pass
 
 
@@ -31,6 +39,26 @@ class CategoryNotFound(Exception):
 
 class ItemNotFound(Exception):
     pass
+
+
+class ItemAccessDenied(Exception):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class ItemAudio:
+    data: bytes
+    content_type: Literal["audio/mpeg", "audio/mp4"]
+
+    def object_key(self, item_id: UUID) -> str:
+        extension = "mp3" if self.content_type == "audio/mpeg" else "m4a"
+        return f"items/{item_id}/audio/{uuid4()}.{extension}"
+
+
+@dataclass(frozen=True, slots=True)
+class ItemAudioChange:
+    previous_key: str | None
+    audio_url: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +81,7 @@ class ItemDetail:
     image_urls: tuple[str, ...] = ()
     cover_image_url: str | None = None
     seller_nickname: str | None = None
+    audio_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,13 +109,31 @@ class CatalogRepository(Protocol):
 
     async def find_item(self, item_id: UUID) -> ItemDetail | None: ...
 
-    async def insert_item(self, item: Item, image_keys: tuple[str, ...] = ()) -> ItemDetail: ...
+    async def insert_item(
+        self, item: Item, image_keys: tuple[str, ...] = (), *, audio_key: str | None = None
+    ) -> ItemDetail: ...
+
+    async def require_owner(self, item_id: UUID, seller_id: UUID) -> None: ...
+
+    async def set_item_audio(
+        self, item_id: UUID, seller_id: UUID, audio_key: str | None
+    ) -> ItemAudioChange: ...
 
 
-class ItemImageStorage(Protocol):
+class ItemMediaStorage(Protocol):
     async def upload(self, object_key: str, data: bytes) -> None: ...
 
+    async def upload_audio(self, object_key: str, audio: ItemAudio) -> None: ...
+
     async def delete(self, object_key: str) -> None: ...
+
+
+async def delete_item_objects(storage: ItemMediaStorage, object_keys: list[str]) -> None:
+    for key in object_keys:
+        try:
+            await storage.delete(key)
+        except ItemStorageUnavailable:
+            logger.warning("Item file cleanup failed: object_key=%s", key)
 
 
 def normalize_search_text(text: str) -> str:
@@ -127,39 +174,76 @@ class BrowseCatalog:
 
 
 class PublishItem:
-    def __init__(self, repository: CatalogRepository, image_storage: ItemImageStorage | None = None):
+    def __init__(self, repository: CatalogRepository, storage: ItemMediaStorage | None = None):
         self.repository = repository
-        self.image_storage = image_storage
+        self.storage = storage
 
     async def execute(
-        self, seller_id: UUID, draft: ItemDraft, images: tuple[bytes, ...] = ()
+        self, seller_id: UUID, draft: ItemDraft, images: tuple[bytes, ...] = (),
+        *, audio: ItemAudio | None = None,
     ) -> ItemDetail:
         item = Item(seller_id=seller_id, **asdict(draft))
-        if not images:
+        if not images and audio is None:
             return await self.repository.insert_item(item)
 
-        storage = self.image_storage
+        storage = self.storage
         if storage is None:
+            if audio is not None:
+                raise AudioStorageUnavailable
             raise ImageStorageUnavailable
         if not await self.repository.category_exists(item.category_id):
             raise CategoryNotFound
 
         attempted_keys = []
+        audio_key = None
         try:
             for image in images:
                 object_key = f"items/{item.id}/{uuid4()}.webp"
                 # 書き込み後に応答だけを失う場合に備え、試行したキーも回収対象にする。
                 attempted_keys.append(object_key)
                 await storage.upload(object_key, image)
-            return await self.repository.insert_item(item, tuple(attempted_keys))
+            image_keys = tuple(attempted_keys)
+            if audio is not None:
+                audio_key = audio.object_key(item.id)
+                attempted_keys.append(audio_key)
+                await storage.upload_audio(audio_key, audio)
+            return await self.repository.insert_item(item, image_keys, audio_key=audio_key)
         except ItemCommitUncertain:
-            # DBで保存結果を確認できるまで、成立した出品の画像を消さない。
-            logger.warning("Item image cleanup deferred: item_id=%s", item.id)
+            # DBで保存結果を確認できるまで、成立した出品のファイルを消さない。
+            logger.warning("Item file cleanup deferred: item_id=%s", item.id)
             raise
-        except (ImageStorageUnavailable, CatalogUnavailable, CategoryNotFound):
-            for object_key in attempted_keys:
-                try:
-                    await storage.delete(object_key)
-                except ImageStorageUnavailable:
-                    logger.warning("Item image cleanup failed: object_key=%s", object_key)
+        except (ItemStorageUnavailable, CatalogUnavailable, CategoryNotFound):
+            await delete_item_objects(storage, attempted_keys)
             raise
+
+
+class EditItemAudio:
+    def __init__(self, repository: CatalogRepository, storage: ItemMediaStorage | None):
+        self.repository = repository
+        self.storage = storage
+
+    async def require_owner(self, item_id: UUID, seller_id: UUID) -> None:
+        await self.repository.require_owner(item_id, seller_id)
+
+    async def execute(self, item_id: UUID, seller_id: UUID, audio: ItemAudio | None) -> str | None:
+        storage = self.storage
+        if storage is None:
+            raise AudioStorageUnavailable
+
+        audio_key = None
+        try:
+            if audio is not None:
+                audio_key = audio.object_key(item_id)
+                await storage.upload_audio(audio_key, audio)
+            change = await self.repository.set_item_audio(item_id, seller_id, audio_key)
+        except ItemCommitUncertain:
+            logger.warning("Item audio cleanup deferred: item_id=%s", item_id)
+            raise
+        except (ItemStorageUnavailable, CatalogUnavailable, ItemNotFound, ItemAccessDenied):
+            if audio_key is not None:
+                await delete_item_objects(storage, [audio_key])
+            raise
+
+        if change.previous_key is not None and change.previous_key != audio_key:
+            await delete_item_objects(storage, [change.previous_key])
+        return change.audio_url
