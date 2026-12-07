@@ -17,7 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 # 先頭に「.」が付いた import は、同じ api パッケージ内のコードを読み込む。
 from .application.account_items import AccountItems
 from .application.cart import Cart
-from .application.catalog import BrowseCatalog, PublishItem
+from .application.catalog import BrowseCatalog, EditItemAudio, PublishItem
 from .application.co_viewed_items import CoViewedItems
 from .application.purchases import Purchases
 from .application.recommendations import Recommendations, RecommendationUnavailable
@@ -70,6 +70,7 @@ async def lifespan(app: FastAPI):
         app.state.browse_catalog = BrowseCatalog(catalog_repository)
         app.state.co_viewed_items = CoViewedItems(catalog_repository, load_co_viewed_rules())
         app.state.publish_item = PublishItem(catalog_repository, image_storage)
+        app.state.edit_item_audio = EditItemAudio(catalog_repository, image_storage)
         app.state.account_items = AccountItems(catalog_repository)
         predictor = None
         try:

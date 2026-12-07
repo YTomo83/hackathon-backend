@@ -18,10 +18,14 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
 from ..application.catalog import (
+    AudioStorageUnavailable,
     BrowseCatalog,
     CatalogUnavailable,
     CategoryNotFound,
+    EditItemAudio,
     ImageStorageUnavailable,
+    ItemAccessDenied,
+    ItemAudio,
     ItemCommitUncertain,
     ItemCursor,
     ItemDetail,
@@ -45,19 +49,27 @@ from .cursors import (
     CursorQuery, InvalidCursor, PageLimit, decode_cursor_payload, encode_cursor_payload, valid_cursor_timestamp,
 )
 from .errors import ErrorField, ErrorResponse, error_response
+from .item_audio import (
+    MAX_ITEM_AUDIO_BYTES, MAX_ITEM_AUDIO_MIB, AudioValidationUnavailable, InvalidItemAudio, validate_item_audio,
+)
 from .item_images import MAX_ITEM_IMAGES, MAX_ITEM_IMAGE_BYTES, MAX_ITEM_IMAGE_MIB, InvalidItemImage, encode_item_image
 from .users import AuthenticatedRoute, CurrentUser, unauthenticated_response
 
 
 MAX_ITEM_JSON_BYTES = 64 * 1024
-# 各写真に加え、商品情報とmultipartのヘッダーを収める余裕を確保する。
-MAX_ITEM_MULTIPART_BYTES = MAX_ITEM_IMAGES * MAX_ITEM_IMAGE_BYTES + 1024 * 1024
+# 各ファイルに加え、商品情報とmultipartのヘッダーを収める余裕を確保する。
+MAX_ITEM_MULTIPART_WITHOUT_AUDIO_BYTES = MAX_ITEM_IMAGES * MAX_ITEM_IMAGE_BYTES + 1024 * 1024
+MAX_ITEM_MULTIPART_BYTES = MAX_ITEM_MULTIPART_WITHOUT_AUDIO_BYTES + MAX_ITEM_AUDIO_BYTES
+MAX_AUDIO_MULTIPART_BYTES = MAX_ITEM_AUDIO_BYTES + 1024 * 1024
 # デコード中は圧縮前の画素をメモリに置くため、同時処理数を制限する。
 image_encoding_limit = CapacityLimiter(2)
+audio_validation_limit = CapacityLimiter(2)
 
 
 class ItemBodyTooLarge(MultiPartException):
-    pass
+    def __init__(self, message: str, field: str | None = None):
+        super().__init__(message)
+        self.field = field
 
 
 class CursorPayload(BaseModel):
@@ -122,6 +134,11 @@ class ItemDetailResponse(ItemSummaryResponse):
     shipping_days_max: ShippingDaysMax
     shipping_method: ShippingMethod
     image_urls: tuple[str, ...] = ()
+    audio_url: str | None = None
+
+
+class ItemAudioResponse(BaseModel):
+    audio_url: str | None
 
 
 def validate_shipping_days_type(value: object) -> object:
@@ -181,11 +198,15 @@ async def limited_body(request: Request, max_bytes: int) -> AsyncGenerator[bytes
 
 
 class ItemMultipartParser(MultiPartParser):
-    def __init__(self, request: Request):
+    def __init__(self, request: Request, *, audio_only: bool = False):
         self.complete = False
+        self.received_bytes = 0
+        self.max_body_bytes = MAX_AUDIO_MULTIPART_BYTES if audio_only else MAX_ITEM_MULTIPART_BYTES
         super().__init__(
             request.headers, self.complete_body(request),
-            max_files=MAX_ITEM_IMAGES, max_fields=1, max_part_size=MAX_ITEM_JSON_BYTES,
+            max_files=1 if audio_only else MAX_ITEM_IMAGES + 1,
+            max_fields=0 if audio_only else 1,
+            max_part_size=MAX_ITEM_JSON_BYTES,
         )
 
     def on_end(self) -> None:
@@ -193,31 +214,55 @@ class ItemMultipartParser(MultiPartParser):
         self.complete = True
 
     async def complete_body(self, request: Request) -> AsyncGenerator[bytes, None]:
-        async for chunk in limited_body(request, MAX_ITEM_MULTIPART_BYTES):
+        async for chunk in limited_body(request, self.max_body_bytes):
+            self.received_bytes += len(chunk)
             yield chunk
         # 終端が欠けたままパーサーが項目を返す場合も、出品全体を拒否する。
         if not self.complete:
-            raise MultiPartException("商品や写真の送信が途中で中断されました。")
+            raise MultiPartException("出品データの送信が途中で中断されました。")
 
 
-async def parse_item_form(request: Request) -> tuple[CreateItemRequest, tuple[bytes, ...]]:
-    form = await ItemMultipartParser(request).parse()
+async def read_item_audio(part: object) -> ItemAudio:
+    if not isinstance(part, UploadFile):
+        raise InvalidItemAudio("音声ファイルを選んでください。")
+    data = await part.read(MAX_ITEM_AUDIO_BYTES + 1)
+    if len(data) > MAX_ITEM_AUDIO_BYTES:
+        raise ItemBodyTooLarge(f"音源は{MAX_ITEM_AUDIO_MIB} MiBまでです。", field="audio")
+    return await to_thread.run_sync(validate_item_audio, data, limiter=audio_validation_limit)
+
+
+async def parse_item_form(request: Request) -> tuple[CreateItemRequest, tuple[bytes, ...], ItemAudio | None]:
+    parser = ItemMultipartParser(request)
+    form = await parser.parse()
     try:
         item = form.get("item")
         if not isinstance(item, str):
             raise MultiPartException("商品情報を指定してください。")
         payload = CreateItemRequest.model_validate_json(item)
+
+        audio_parts = form.getlist("audio")
+        if len(audio_parts) > 1:
+            raise InvalidItemAudio("音源は1ファイルまで添付できます。")
+        if not audio_parts and parser.received_bytes > MAX_ITEM_MULTIPART_WITHOUT_AUDIO_BYTES:
+            raise ItemBodyTooLarge("送信データの容量が上限を超えています。")
+
+        if len(form.getlist("images")) > MAX_ITEM_IMAGES:
+            raise InvalidItemImage(f"写真は最大{MAX_ITEM_IMAGES}枚です。")
         images = []
+        audio = None
         for name, part in form.multi_items():
             if name == "item" and isinstance(part, str):
                 continue
+            if name == "audio":
+                audio = await read_item_audio(part)
+                continue
             if name != "images" or not isinstance(part, UploadFile):
-                raise MultiPartException("送信された写真の項目を確認してください。")
+                raise MultiPartException("出品データの項目を確認してください。")
             data = await part.read(MAX_ITEM_IMAGE_BYTES + 1)
             if len(data) > MAX_ITEM_IMAGE_BYTES:
                 raise ItemBodyTooLarge(f"写真は1枚あたり{MAX_ITEM_IMAGE_MIB} MiBまでです。")
             images.append(await to_thread.run_sync(encode_item_image, data, limiter=image_encoding_limit))
-        return payload, tuple(images)
+        return payload, tuple(images), audio
     finally:
         await form.close()
 
@@ -242,15 +287,24 @@ class CatalogRoute(AuthenticatedRoute):
                     for issue in error.errors()
                 ])
             except ItemBodyTooLarge as error:
-                return error_response(413, "PAYLOAD_TOO_LARGE", error.message)
+                fields = [ErrorField(field=error.field, message=error.message)] if error.field else None
+                return error_response(413, "PAYLOAD_TOO_LARGE", error.message, fields=fields)
             except (MultiPartException, FormParserError):
+                if request.method == "PUT":
+                    return validation_error([ErrorField(field="audio", message="音声ファイルを1件送ってください。")])
                 return validation_error([ErrorField(
-                    field="images", message="商品情報と写真を確認してください。写真は最大3枚です。",
+                    field="images", message="送信内容を確認してください。写真は最大3枚、音源は1ファイルです。",
                 )])
             except InvalidItemImage as error:
                 return validation_error([ErrorField(field="images", message=str(error))])
+            except InvalidItemAudio as error:
+                return validation_error([ErrorField(field="audio", message=str(error))])
+            except AudioValidationUnavailable:
+                return error_response(503, "AUDIO_VALIDATION_UNAVAILABLE", "現在、音源を確認できません。")
             except ImageStorageUnavailable:
                 return error_response(503, "IMAGE_STORAGE_UNAVAILABLE", "写真を保存できませんでした。")
+            except AudioStorageUnavailable:
+                return error_response(503, "AUDIO_STORAGE_UNAVAILABLE", "音源を保存または削除できませんでした。")
             except InvalidCursor:
                 return validation_error([
                     ErrorField(field="cursor", message="同じ検索語とカテゴリで取得したカーソルを指定してください。")
@@ -261,12 +315,22 @@ class CatalogRoute(AuthenticatedRoute):
                 ])
             except ItemNotFound:
                 return error_response(404, "ITEM_NOT_FOUND", "商品が見つかりません。")
+            except ItemAccessDenied:
+                return error_response(403, "ITEM_ACCESS_DENIED", "出品者本人だけが音源を編集できます。")
             except ItemCommitUncertain:
+                if request.method in ("PUT", "DELETE"):
+                    return error_response(
+                        503, "ITEM_AUDIO_UPDATE_UNCERTAIN", "更新結果を確認できませんでした。商品詳細を再読み込みしてください。",
+                    )
                 return error_response(
                     503, "ITEM_PUBLISH_UNCERTAIN", "保存結果を確認できませんでした。商品一覧でご確認ください。",
                 )
             except CatalogUnavailable:
-                message = "出品を保存できません。" if request.method == "POST" else "商品情報を取得できません。"
+                message = {
+                    "POST": "出品を保存できません。",
+                    "PUT": "音源を保存できませんでした。",
+                    "DELETE": "音源を削除できませんでした。",
+                }.get(request.method, "商品情報を取得できません。")
                 return error_response(503, "DATABASE_UNAVAILABLE", message)
 
         return handle
@@ -298,11 +362,18 @@ def get_publish_item(request: Request) -> PublishItem:
     return request.app.state.publish_item
 
 
+def get_edit_item_audio(request: Request) -> EditItemAudio:
+    return request.app.state.edit_item_audio
+
+
+AudioEditor = Annotated[EditItemAudio, Depends(get_edit_item_audio)]
+
+
 def item_detail_data(detail: ItemDetail):
     return {
         **asdict(detail.item), "category": detail.category,
         "cover_image_url": detail.cover_image_url, "image_urls": detail.image_urls,
-        "seller_nickname": detail.seller_nickname,
+        "seller_nickname": detail.seller_nickname, "audio_url": detail.audio_url,
     }
 
 
@@ -341,7 +412,7 @@ async def list_items(
     status_code=201,
     responses={
         401: unauthenticated_response,
-        413: {"model": ErrorResponse, "description": "写真またはリクエストが容量上限を超えた"},
+        413: {"model": ErrorResponse, "description": "写真・音源・リクエストのいずれかが容量上限を超えた"},
         415: {"model": ErrorResponse, "description": "未対応のリクエスト形式"},
         422: validation_response,
     },
@@ -358,6 +429,10 @@ async def list_items(
                     "maxItems": MAX_ITEM_IMAGES,
                     "items": {"type": "string", "format": "binary"},
                 },
+                "audio": {
+                    "type": "string", "format": "binary",
+                    "description": f"演奏音源（任意、MP3またはM4AのAAC音声、最大{MAX_ITEM_AUDIO_MIB} MiB）。",
+                },
             },
         }},
     }}},
@@ -369,8 +444,9 @@ async def create_item(
 ):
     media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     images = ()
+    audio = None
     if media_type == "multipart/form-data":
-        payload, images = await parse_item_form(request)
+        payload, images, audio = await parse_item_form(request)
     elif media_type in ("", "application/json") or (
         media_type.startswith("application/") and media_type.endswith("+json")
     ):
@@ -381,7 +457,7 @@ async def create_item(
     else:
         return error_response(415, "UNSUPPORTED_MEDIA_TYPE", "出品データの送信形式に対応していません。")
 
-    detail = await publish_item.execute(user.id, ItemDraft(**payload.model_dump()), images)
+    detail = await publish_item.execute(user.id, ItemDraft(**payload.model_dump()), images, audio=audio)
     return {**item_detail_data(detail), "seller_nickname": user.nickname}
 
 
@@ -394,9 +470,56 @@ async def create_item(
     },
     summary="売却済みを含む商品詳細を取得する",
 )
-async def get_item(item_id: UUID, catalog: Catalog):
+async def get_item(item_id: UUID, catalog: Catalog, response: Response):
     detail = await catalog.get_item(item_id)
+    response.headers["Cache-Control"] = "no-store"
     return item_detail_data(detail)
+
+
+item_audio_responses = {
+    401: unauthenticated_response,
+    403: {"model": ErrorResponse, "description": "出品者本人ではない"},
+    404: {"model": ErrorResponse, "description": "商品が見つからない"},
+    422: validation_response,
+}
+
+
+@router.put(
+    "/items/{item_id}/audio",
+    response_model=ItemAudioResponse,
+    responses={
+        **item_audio_responses,
+        413: {"model": ErrorResponse, "description": "容量上限を超えた"},
+        415: {"model": ErrorResponse, "description": "未対応のリクエスト形式"},
+    },
+    summary="出品者が演奏音源を追加・差し替えする",
+    openapi_extra={"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+        "type": "object", "required": ["audio"], "properties": {"audio": {"type": "string", "format": "binary"}},
+    }}}}},
+)
+async def put_item_audio(item_id: UUID, request: Request, user: CurrentUser, editor: AudioEditor):
+    await editor.require_owner(item_id, user.id)
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "multipart/form-data":
+        return error_response(415, "UNSUPPORTED_MEDIA_TYPE", "音源はファイルとして送信してください。")
+
+    form = await ItemMultipartParser(request, audio_only=True).parse()
+    try:
+        audio = await read_item_audio(form.get("audio"))
+    finally:
+        await form.close()
+    return {"audio_url": await editor.execute(item_id, user.id, audio)}
+
+
+@router.delete(
+    "/items/{item_id}/audio",
+    response_model=ItemAudioResponse,
+    responses=item_audio_responses,
+    summary="出品者が演奏音源を削除する",
+)
+async def delete_item_audio(item_id: UUID, user: CurrentUser, editor: AudioEditor):
+    await editor.require_owner(item_id, user.id)
+    return {"audio_url": await editor.execute(item_id, user.id, None)}
 
 
 @router.get(

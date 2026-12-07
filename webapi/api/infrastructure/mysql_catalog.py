@@ -12,11 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ..application.account_items import AccountItemCursor, ItemCollection
 from ..application.catalog import (
-    CatalogUnavailable, CategoryNotFound, ItemCommitUncertain, ItemCursor, ItemDetail, ItemNotFound, ItemSummary,
-    normalize_search_text,
+    CatalogUnavailable, CategoryNotFound, ItemAccessDenied, ItemAudioChange, ItemCommitUncertain, ItemCursor,
+    ItemDetail, ItemNotFound, ItemSummary, normalize_search_text,
 )
 from ..domain.models import Category, Item
-from .gcs_item_images import public_item_image_url
+from .gcs_item_images import public_item_image_url, public_item_object_url
 
 
 logger = logging.getLogger(__name__)
@@ -219,7 +219,7 @@ class MySQLCatalogRepository:
                    c.name AS category_name, i.title, i.description, i.price,
                    i.item_condition, i.ship_from_prefecture_code, i.shipping_days_max,
                    i.shipping_fee_payer, i.shipping_method, i.status, i.created_at,
-                   photo.object_key, photo.`position` AS photo_position
+                   photo.object_key, photo.`position` AS photo_position, i.audio_object_key
             FROM items AS i JOIN categories AS c ON c.id = i.category_id
             LEFT JOIN users AS seller ON seller.id = i.seller_id
             LEFT JOIN item_images AS photo ON photo.item_id = i.id
@@ -251,12 +251,15 @@ class MySQLCatalogRepository:
             image_urls=self._image_urls(photo["object_key"] for photo in rows),
             cover_image_url=public_item_image_url(self.image_bucket, cover_key),
             seller_nickname=row["seller_nickname"],
+            audio_url=public_item_object_url(self.image_bucket, row["audio_object_key"]),
         )
 
     def _image_urls(self, object_keys: Iterable[str | None]) -> tuple[str, ...]:
         return tuple(url for key in object_keys if (url := public_item_image_url(self.image_bucket, key)) is not None)
 
-    async def insert_item(self, item: Item, image_keys: tuple[str, ...] = ()) -> ItemDetail:
+    async def insert_item(
+        self, item: Item, image_keys: tuple[str, ...] = (), *, audio_key: str | None = None
+    ) -> ItemDetail:
         detail = None
         try:
             async with self.engine.begin() as connection:
@@ -275,11 +278,11 @@ class MySQLCatalogRepository:
                         INSERT INTO items (
                             id, seller_id, category_id, title, search_title, description, price, item_condition,
                             ship_from_prefecture_code, shipping_days_max, shipping_fee_payer,
-                            shipping_method, status, created_at
+                            shipping_method, status, created_at, audio_object_key
                         ) VALUES (
                             :id, :seller_id, :category_id, :title, :search_title, :description, :price, :item_condition,
                             :ship_from_prefecture_code, :shipping_days_max, :shipping_fee_payer,
-                            :shipping_method, :status, :created_at
+                            :shipping_method, :status, :created_at, :audio_key
                         )
                     """),
                     {
@@ -288,6 +291,7 @@ class MySQLCatalogRepository:
                         "seller_id": str(item.seller_id),
                         "search_title": normalize_search_text(item.title),
                         "created_at": created_at.replace(tzinfo=None),
+                        "audio_key": audio_key,
                     },
                 )
                 if image_keys:
@@ -309,11 +313,12 @@ class MySQLCatalogRepository:
                     category=Category(category["id"], category["code"], category["name"]),
                     image_urls=image_urls,
                     cover_image_url=image_urls[0] if image_urls else None,
+                    audio_url=public_item_object_url(self.image_bucket, audio_key),
                 )
             return detail
         except SQLAlchemyError as error:
             logger.warning("Catalog write unavailable: %s", type(error).__name__)
-            if image_keys and detail is not None:
+            if (image_keys or audio_key is not None) and detail is not None:
                 # COMMITの応答を失った場合、別接続のロック読み取りで元の処理の確定を待つ。
                 try:
                     rows = await self._read(
@@ -323,4 +328,48 @@ class MySQLCatalogRepository:
                     raise ItemCommitUncertain from read_error
                 if rows:
                     return detail
+            raise CatalogUnavailable from error
+
+    async def require_owner(self, item_id: UUID, seller_id: UUID) -> None:
+        rows = await self._read("SELECT seller_id FROM items WHERE id = :id", {"id": str(item_id)})
+        self._check_owner(rows[0] if rows else None, seller_id)
+
+    @staticmethod
+    def _check_owner(row: RowMapping | None, seller_id: UUID) -> None:
+        if row is None:
+            raise ItemNotFound
+        if UUID(row["seller_id"]) != seller_id:
+            raise ItemAccessDenied
+
+    async def set_item_audio(
+        self, item_id: UUID, seller_id: UUID, audio_key: str | None
+    ) -> ItemAudioChange:
+        parameters = {"id": str(item_id)}
+        change = None
+        try:
+            async with self.engine.begin() as connection:
+                result = await connection.execute(text("""
+                    SELECT seller_id, audio_object_key FROM items WHERE id = :id FOR UPDATE
+                """), parameters)
+                row = result.mappings().one_or_none()
+                self._check_owner(row, seller_id)
+                previous_key = row["audio_object_key"]
+                if previous_key != audio_key:
+                    await connection.execute(text("""
+                        UPDATE items SET audio_object_key = :audio_key WHERE id = :id
+                    """), {**parameters, "audio_key": audio_key})
+                change = ItemAudioChange(previous_key, public_item_object_url(self.image_bucket, audio_key))
+            return change
+        except SQLAlchemyError as error:
+            logger.warning("Item audio write unavailable: %s", type(error).__name__)
+            if change is not None:
+                # ロックした再照会で、コミット応答を失った場合の保存結果を確認する。
+                try:
+                    rows = await self._read(
+                        "SELECT audio_object_key FROM items WHERE id = :id FOR SHARE", parameters,
+                    )
+                except CatalogUnavailable as read_error:
+                    raise ItemCommitUncertain from read_error
+                if rows and rows[0]["audio_object_key"] == audio_key:
+                    return change
             raise CatalogUnavailable from error
