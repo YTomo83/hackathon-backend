@@ -124,7 +124,7 @@ class MySQLCatalogRepository:
 
     async def list_listed_items(
         self, category_id: int | None, limit: int, cursor: ItemCursor | None,
-        *, search_terms: tuple[str, ...] = (),
+        *, search_terms: tuple[str, ...] = (), followed_by: UUID | None = None,
     ) -> list[ItemSummary]:
         # SQLに加えるのは固定の条件式だけ。リクエストの値はパラメーターで渡す。
         conditions = ["i.status = 'listed'"]
@@ -132,6 +132,12 @@ class MySQLCatalogRepository:
         if category_id is not None:
             conditions.append("i.category_id = :category_id")
             parameters["category_id"] = category_id
+        if followed_by is not None:
+            conditions.append("""EXISTS (
+                SELECT 1 FROM user_follows AS f
+                WHERE f.follower_id = :follower_id AND f.followee_id = i.seller_id
+            )""")
+            parameters["follower_id"] = str(followed_by)
         if cursor is not None:
             # 一覧の並びと同じ2列で、前ページの最終行より後ろだけを取得する。
             conditions.append("(i.created_at < :created_at OR (i.created_at = :created_at AND i.id < :id))")

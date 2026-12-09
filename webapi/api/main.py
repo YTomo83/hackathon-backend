@@ -19,6 +19,7 @@ from .application.account_items import AccountItems
 from .application.cart import Cart
 from .application.catalog import BrowseCatalog, EditItemAudio, PublishItem
 from .application.co_viewed_items import CoViewedItems
+from .application.follows import Follows
 from .application.purchases import Purchases
 from .application.recommendations import Recommendations, RecommendationUnavailable
 from .application.users import GetPublicProfile, RegisterUser, UpdateProfile
@@ -30,12 +31,14 @@ from .infrastructure.lightgbm_recommendations import LightGBMCategoryPredictor
 from .infrastructure.mysql_cart import MySQLCartRepository
 from .infrastructure.mysql_catalog import MySQLCatalogRepository
 from .infrastructure.mysql_chat import MySQLChatRepository
+from .infrastructure.mysql_follows import MySQLFollowRepository
 from .infrastructure.mysql_purchases import MySQLPurchaseRepository
 from .infrastructure.mysql_users import MySQLUserRepository
 from .presentation.account_items import router as account_items_router
 from .presentation.cart import router as cart_router
 from .presentation.catalog import router as catalog_router
 from .presentation.chat import router as chat_router
+from .presentation.follows import router as follows_router
 from .presentation.public_profiles import router as public_profiles_router
 from .presentation.purchases import router as purchases_router
 from .presentation.recommendations import router as recommendations_router
@@ -79,6 +82,7 @@ async def lifespan(app: FastAPI):
             logger.warning("Recommendation model initialization failed: %s", error)
         app.state.recommendations = Recommendations(catalog_repository, predictor)
         app.state.cart = Cart(MySQLCartRepository(app.state.db, bucket_name))
+        app.state.follows = Follows(MySQLFollowRepository(app.state.db), catalog_repository)
         app.state.chat = MySQLChatRepository(app.state.db)
         app.state.purchases = Purchases(MySQLPurchaseRepository(app.state.db, bucket_name))
         user_repository = MySQLUserRepository(app.state.db)
@@ -116,6 +120,7 @@ app.include_router(account_items_router)
 app.include_router(cart_router)
 app.include_router(catalog_router)
 app.include_router(chat_router)
+app.include_router(follows_router)
 app.include_router(purchases_router)
 app.include_router(recommendations_router)
 
