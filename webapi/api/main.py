@@ -27,6 +27,9 @@ from .database import create_db_engine
 from .infrastructure.co_viewed_rules import load_co_viewed_rules
 from .infrastructure.firebase_identity import FirebaseIdentityVerifier
 from .infrastructure.gcs_item_images import GCSItemImageStorage
+from .infrastructure.gemini_listing_descriptions import (
+    DEFAULT_GEMINI_LOCATION, DEFAULT_LISTING_DESCRIPTION_MODEL, GeminiListingDescriptions,
+)
 from .infrastructure.lightgbm_recommendations import LightGBMCategoryPredictor
 from .infrastructure.mysql_cart import MySQLCartRepository
 from .infrastructure.mysql_catalog import MySQLCatalogRepository
@@ -39,6 +42,7 @@ from .presentation.cart import router as cart_router
 from .presentation.catalog import router as catalog_router
 from .presentation.chat import router as chat_router
 from .presentation.follows import router as follows_router
+from .presentation.listing_descriptions import router as listing_descriptions_router
 from .presentation.public_profiles import router as public_profiles_router
 from .presentation.purchases import router as purchases_router
 from .presentation.recommendations import router as recommendations_router
@@ -58,6 +62,7 @@ async def lifespan(app: FastAPI):
     app.state.register_user = None
     firebase_app = None
     image_storage = None
+    app.state.listing_descriptions = None
     try:
         bucket_name = os.environ.get("ITEM_IMAGE_BUCKET", "").strip()
         if bucket_name:
@@ -99,6 +104,12 @@ async def lifespan(app: FastAPI):
                 FirebaseIdentityVerifier(firebase_app), user_repository
             )
 
+        gemini_project = os.environ.get("GEMINI_PROJECT_ID", "").strip()
+        if gemini_project:
+            gemini_location = os.environ.get("GEMINI_LOCATION", "").strip() or DEFAULT_GEMINI_LOCATION
+            gemini_model = os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_LISTING_DESCRIPTION_MODEL
+            app.state.listing_descriptions = GeminiListingDescriptions(gemini_project, gemini_location, gemini_model)
+
         # ここまで準備できたら、FastAPI がリクエストの受付を始める。
         yield
     finally:
@@ -107,6 +118,8 @@ async def lifespan(app: FastAPI):
             delete_app(firebase_app)
         if image_storage is not None:
             image_storage.close()
+        if app.state.listing_descriptions is not None:
+            await app.state.listing_descriptions.close()
         # await で非同期の終了処理が完了するまで待つ。
         await app.state.db.dispose()
 
@@ -121,6 +134,7 @@ app.include_router(cart_router)
 app.include_router(catalog_router)
 app.include_router(chat_router)
 app.include_router(follows_router)
+app.include_router(listing_descriptions_router)
 app.include_router(purchases_router)
 app.include_router(recommendations_router)
 

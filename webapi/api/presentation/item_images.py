@@ -1,7 +1,8 @@
-"""出品時に受け取った画像を検証し、公開用のWebPに変換する。"""
+"""商品写真を検証し、メタデータを取り除いたWebPに変換する。"""
 
 from io import BytesIO
 
+from anyio import CapacityLimiter, to_thread
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 
@@ -11,6 +12,8 @@ MAX_ITEM_IMAGE_BYTES = MAX_ITEM_IMAGE_MIB * 1024 * 1024
 MAX_ITEM_IMAGE_PIXELS = 25_000_000
 MAX_ITEM_IMAGE_DIMENSION = 1920
 ITEM_IMAGE_FORMATS = ["JPEG", "PNG", "WEBP"]
+# デコード中は圧縮前の画素をメモリに置くため、同時処理数を制限する。
+image_encoding_limit = CapacityLimiter(2)
 
 
 class InvalidItemImage(Exception):
@@ -37,3 +40,7 @@ def encode_item_image(data: bytes) -> bytes:
         raise InvalidItemImage("写真は2,500万画素以下にしてください。") from error
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError, OverflowError) as error:
         raise InvalidItemImage("有効なJPEG・PNG・WebPの写真を選んでください。") from error
+
+
+async def prepare_item_image(data: bytes) -> bytes:
+    return await to_thread.run_sync(encode_item_image, data, limiter=image_encoding_limit)

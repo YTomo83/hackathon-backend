@@ -1,7 +1,6 @@
 """カテゴリ・商品の公開閲覧と認証付きの出品API。"""
 
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator
 from dataclasses import asdict
 from hashlib import sha256
 from typing import Annotated
@@ -14,8 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 from python_multipart.exceptions import FormParserError
 from starlette.datastructures import UploadFile
-from starlette.formparsers import MultiPartException, MultiPartParser
-from starlette.requests import ClientDisconnect
+from starlette.formparsers import MultiPartException
 
 from ..application.catalog import (
     AudioStorageUnavailable,
@@ -52,7 +50,8 @@ from .errors import ErrorField, ErrorResponse, error_response
 from .item_audio import (
     MAX_ITEM_AUDIO_BYTES, MAX_ITEM_AUDIO_MIB, AudioValidationUnavailable, InvalidItemAudio, validate_item_audio,
 )
-from .item_images import MAX_ITEM_IMAGES, MAX_ITEM_IMAGE_BYTES, MAX_ITEM_IMAGE_MIB, InvalidItemImage, encode_item_image
+from .item_images import MAX_ITEM_IMAGES, MAX_ITEM_IMAGE_BYTES, MAX_ITEM_IMAGE_MIB, InvalidItemImage, prepare_item_image
+from .request_body import ItemBodyTooLarge, LimitedMultipartParser, limited_body
 from .users import AuthenticatedRoute, CurrentUser, unauthenticated_response
 
 
@@ -61,15 +60,7 @@ MAX_ITEM_JSON_BYTES = 64 * 1024
 MAX_ITEM_MULTIPART_WITHOUT_AUDIO_BYTES = MAX_ITEM_IMAGES * MAX_ITEM_IMAGE_BYTES + 1024 * 1024
 MAX_ITEM_MULTIPART_BYTES = MAX_ITEM_MULTIPART_WITHOUT_AUDIO_BYTES + MAX_ITEM_AUDIO_BYTES
 MAX_AUDIO_MULTIPART_BYTES = MAX_ITEM_AUDIO_BYTES + 1024 * 1024
-# デコード中は圧縮前の画素をメモリに置くため、同時処理数を制限する。
-image_encoding_limit = CapacityLimiter(2)
 audio_validation_limit = CapacityLimiter(2)
-
-
-class ItemBodyTooLarge(MultiPartException):
-    def __init__(self, message: str, field: str | None = None):
-        super().__init__(message)
-        self.field = field
 
 
 class CursorPayload(BaseModel):
@@ -180,46 +171,15 @@ def validation_error(fields: list[ErrorField]) -> JSONResponse:
     return error_response(422, "VALIDATION_ERROR", "入力内容を確認してください。", fields=fields)
 
 
-async def limited_body(request: Request, max_bytes: int) -> AsyncGenerator[bytes, None]:
-    content_length = request.headers.get("content-length", "")
-    if content_length.isascii() and content_length.isdecimal():
-        digits = content_length.lstrip("0")
-        if digits and (len(digits) > len(str(max_bytes)) or int(digits) > max_bytes):
-            raise ItemBodyTooLarge("送信データの容量が上限を超えています。")
-    received = 0
-    try:
-        async for chunk in request.stream():
-            received += len(chunk)
-            if received > max_bytes:
-                raise ItemBodyTooLarge("送信データの容量が上限を超えています。")
-            yield chunk
-    except ClientDisconnect as error:
-        raise MultiPartException("送信が途中で中断されました。") from error
-
-
-class ItemMultipartParser(MultiPartParser):
+class ItemMultipartParser(LimitedMultipartParser):
     def __init__(self, request: Request, *, audio_only: bool = False):
-        self.complete = False
-        self.received_bytes = 0
-        self.max_body_bytes = MAX_AUDIO_MULTIPART_BYTES if audio_only else MAX_ITEM_MULTIPART_BYTES
         super().__init__(
-            request.headers, self.complete_body(request),
+            request,
+            max_body_bytes=MAX_AUDIO_MULTIPART_BYTES if audio_only else MAX_ITEM_MULTIPART_BYTES,
             max_files=1 if audio_only else MAX_ITEM_IMAGES + 1,
             max_fields=0 if audio_only else 1,
             max_part_size=MAX_ITEM_JSON_BYTES,
         )
-
-    def on_end(self) -> None:
-        super().on_end()
-        self.complete = True
-
-    async def complete_body(self, request: Request) -> AsyncGenerator[bytes, None]:
-        async for chunk in limited_body(request, self.max_body_bytes):
-            self.received_bytes += len(chunk)
-            yield chunk
-        # 終端が欠けたままパーサーが項目を返す場合も、出品全体を拒否する。
-        if not self.complete:
-            raise MultiPartException("出品データの送信が途中で中断されました。")
 
 
 async def read_item_audio(part: object) -> ItemAudio:
@@ -261,7 +221,7 @@ async def parse_item_form(request: Request) -> tuple[CreateItemRequest, tuple[by
             data = await part.read(MAX_ITEM_IMAGE_BYTES + 1)
             if len(data) > MAX_ITEM_IMAGE_BYTES:
                 raise ItemBodyTooLarge(f"写真は1枚あたり{MAX_ITEM_IMAGE_MIB} MiBまでです。")
-            images.append(await to_thread.run_sync(encode_item_image, data, limiter=image_encoding_limit))
+            images.append(await prepare_item_image(data))
         return payload, tuple(images), audio
     finally:
         await form.close()
