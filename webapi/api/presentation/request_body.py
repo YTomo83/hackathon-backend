@@ -3,6 +3,7 @@
 from collections.abc import AsyncGenerator
 
 from fastapi import Request
+from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
@@ -11,6 +12,15 @@ class ItemBodyTooLarge(MultiPartException):
     def __init__(self, message: str, field: str | None = None):
         super().__init__(message)
         self.field = field
+
+
+async def read_limited_upload(
+    part: UploadFile, max_bytes: int, *, message: str, field: str | None = None,
+) -> bytes:
+    data = await part.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ItemBodyTooLarge(message, field=field)
+    return data
 
 
 async def limited_body(request: Request, max_bytes: int) -> AsyncGenerator[bytes, None]:

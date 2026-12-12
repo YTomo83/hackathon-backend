@@ -12,7 +12,7 @@ from ..application.purchases import (
     ItemNotInCart, ItemSold, OwnItem, Purchase, PurchaseNotFound, Purchases, PurchaseUnavailable,
 )
 from ..domain.models import ShippingFeePayer
-from .errors import ErrorResponse, error_response
+from .errors import ErrorResponse, error_response, item_not_found_response, item_sold_response
 from .users import AuthenticatedRoute, CurrentUser, unauthenticated_response
 
 
@@ -26,11 +26,11 @@ class PurchaseRoute(AuthenticatedRoute):
             except RequestValidationError:
                 return error_response(422, "VALIDATION_ERROR", "IDの形式を確認してください。")
             except ItemNotFound:
-                return error_response(404, "ITEM_NOT_FOUND", "商品が見つかりません。")
+                return item_not_found_response()
             except OwnItem:
                 return error_response(403, "OWN_ITEM", "自分の出品は購入できません。")
             except ItemSold:
-                return error_response(409, "ITEM_SOLD", "この商品は売り切れです。")
+                return item_sold_response()
             except ItemNotInCart:
                 return error_response(409, "ITEM_NOT_IN_CART", "商品をカートに追加してから購入してください。")
             except PurchaseNotFound:

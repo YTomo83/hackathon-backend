@@ -14,7 +14,7 @@ from .catalog import ItemsResponse
 from .cursors import (
     CursorQuery, InvalidCursor, PageLimit, decode_cursor_payload, encode_cursor_payload, valid_cursor_timestamp,
 )
-from .errors import ErrorResponse, error_response
+from .errors import ErrorResponse, error_response, invalid_list_cursor_response, item_not_found_response
 from .users import AuthenticatedRoute, CurrentUser, unauthenticated_response
 
 
@@ -34,11 +34,11 @@ class AccountItemRoute(AuthenticatedRoute):
             try:
                 return await handler(request)
             except InvalidCursor:
-                return error_response(422, "VALIDATION_ERROR", "同じ一覧で取得したカーソルを指定してください。")
+                return invalid_list_cursor_response()
             except RequestValidationError:
                 return error_response(422, "VALIDATION_ERROR", "一覧の指定または商品IDを確認してください。")
             except ItemNotFound:
-                return error_response(404, "ITEM_NOT_FOUND", "商品が見つかりません。")
+                return item_not_found_response()
             except CatalogUnavailable:
                 message = "閲覧履歴を保存できませんでした。" if request.method == "POST" else "商品一覧を取得できませんでした。"
                 return error_response(503, "DATABASE_UNAVAILABLE", message)

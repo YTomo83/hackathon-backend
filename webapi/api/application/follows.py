@@ -6,6 +6,7 @@ from typing import Protocol
 from uuid import UUID
 
 from .catalog import ItemCursor, ItemSummary
+from .pagination import page_from_rows
 
 
 class OwnFollow(Exception):
@@ -67,20 +68,10 @@ class Follows:
         self, user_id: UUID, limit: int, cursor: FollowedUserCursor | None,
     ) -> tuple[list[FollowedUser], FollowedUserCursor | None]:
         rows = await self.repository.list_users(user_id, limit + 1, cursor)
-        users = rows[:limit]
-        next_cursor = None
-        if len(rows) > limit:
-            last = users[-1]
-            next_cursor = FollowedUserCursor(last.followed_at, last.id)
-        return users, next_cursor
+        return page_from_rows(rows, limit, lambda last: FollowedUserCursor(last.followed_at, last.id))
 
     async def list_items(
         self, user_id: UUID, limit: int, cursor: ItemCursor | None,
     ) -> tuple[list[ItemSummary], ItemCursor | None]:
         rows = await self.catalog.list_listed_items(None, limit + 1, cursor, followed_by=user_id)
-        items = rows[:limit]
-        next_cursor = None
-        if len(rows) > limit:
-            last = items[-1]
-            next_cursor = ItemCursor(last.created_at, last.id, None)
-        return items, next_cursor
+        return page_from_rows(rows, limit, lambda last: ItemCursor(last.created_at, last.id, None))

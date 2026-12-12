@@ -11,7 +11,7 @@ from ..infrastructure.gemini_listing_descriptions import (
 )
 from .errors import ErrorField, ErrorResponse, error_response
 from .item_images import MAX_ITEM_IMAGE_BYTES, MAX_ITEM_IMAGE_MIB, InvalidItemImage, prepare_item_image
-from .request_body import ItemBodyTooLarge, LimitedMultipartParser
+from .request_body import ItemBodyTooLarge, LimitedMultipartParser, read_limited_upload
 from .users import AuthenticatedRoute, CurrentUser, unauthenticated_response, unavailable_response
 
 
@@ -66,9 +66,9 @@ async def generate_listing_description(request: Request, response: Response, _us
                 ])
             if not isinstance(image, UploadFile):
                 raise InvalidItemImage("JPEG・PNG・WebPの写真を1枚選んでください。")
-            photo = await image.read(MAX_ITEM_IMAGE_BYTES + 1)
-            if len(photo) > MAX_ITEM_IMAGE_BYTES:
-                raise ItemBodyTooLarge(f"写真は{MAX_ITEM_IMAGE_MIB} MiBまでです。", field="image")
+            photo = await read_limited_upload(
+                image, MAX_ITEM_IMAGE_BYTES, message=f"写真は{MAX_ITEM_IMAGE_MIB} MiBまでです。", field="image",
+            )
         finally:
             await form.close()
 

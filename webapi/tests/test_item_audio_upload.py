@@ -14,8 +14,9 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from api.application.catalog import (
-    AudioStorageUnavailable, BrowseCatalog, CatalogRepository, CatalogUnavailable, EditItemAudio,
-    ItemAccessDenied, ItemAudioChange, ItemCommitUncertain, ItemDetail, ItemMediaStorage, PublishItem,
+    AudioStorageUnavailable, BrowseCatalog, CatalogReadRepository, CatalogUnavailable, EditItemAudio,
+    ItemAccessDenied, ItemAudioChange, ItemAudioRepository, ItemCommitUncertain, ItemDetail, ItemMediaStorage,
+    ItemPublishRepository, PublishItem,
 )
 from api.domain.models import Category, User
 from api.presentation.catalog import router
@@ -34,19 +35,21 @@ class ItemAudioUploadTests(unittest.TestCase):
         self.other_user = User(firebase_uid="buyer")
         self.items = {}
         self.audio_keys = {}
-        self.repository = AsyncMock(spec=CatalogRepository)
-        self.repository.category_exists.return_value = True
-        self.repository.insert_item.side_effect = self.insert_item
-        self.repository.find_item.side_effect = self.items.get
-        self.repository.require_owner.side_effect = self.require_owner
-        self.repository.set_item_audio.side_effect = self.set_item_audio
+        read_repository = AsyncMock(spec=CatalogReadRepository)
+        read_repository.find_item.side_effect = self.items.get
+        self.publish_repository = AsyncMock(spec=ItemPublishRepository)
+        self.publish_repository.category_exists.return_value = True
+        self.publish_repository.insert_item.side_effect = self.insert_item
+        self.audio_repository = AsyncMock(spec=ItemAudioRepository)
+        self.audio_repository.require_owner.side_effect = self.require_owner
+        self.audio_repository.set_item_audio.side_effect = self.set_item_audio
         self.storage = AsyncMock(spec=ItemMediaStorage)
         app = FastAPI()
         app.state.register_user = AsyncMock()
         app.state.register_user.execute.side_effect = {"seller": self.user, "buyer": self.other_user}.__getitem__
-        app.state.browse_catalog = BrowseCatalog(self.repository)
-        app.state.publish_item = PublishItem(self.repository, self.storage)
-        app.state.edit_item_audio = EditItemAudio(self.repository, self.storage)
+        app.state.browse_catalog = BrowseCatalog(read_repository)
+        app.state.publish_item = PublishItem(self.publish_repository, self.storage)
+        app.state.edit_item_audio = EditItemAudio(self.audio_repository, self.storage)
         app.include_router(router)
         self.client = TestClient(app, headers={"Authorization": "Bearer seller"})
         self.addCleanup(self.client.close)
@@ -103,7 +106,7 @@ class ItemAudioUploadTests(unittest.TestCase):
             self.assertEqual(self.post_form(photos).status_code, 201)
 
         probe.assert_not_called()
-        self.assertEqual(self.repository.insert_item.await_count, 2)
+        self.assertEqual(self.publish_repository.insert_item.await_count, 2)
 
     def test_mp3_and_m4a_publish_with_public_url(self):
         max_photo = self.photo.ljust(MAX_ITEM_IMAGE_BYTES, b"\0")
@@ -136,7 +139,7 @@ class ItemAudioUploadTests(unittest.TestCase):
                 response = self.post_form([("audio", ("renamed.mp3", b"test", "audio/mpeg"))])
                 self.assertEqual(response.status_code, 422)
                 self.assertEqual(response.json()["error"]["fields"][0]["field"], "audio")
-        self.repository.insert_item.assert_not_awaited()
+        self.publish_repository.insert_item.assert_not_awaited()
 
     def test_rejects_duplicate_oversized_and_empty_audio_before_probing(self):
         audio = ("audio", ("recording.mp3", b"test", "audio/mpeg"))
@@ -149,7 +152,7 @@ class ItemAudioUploadTests(unittest.TestCase):
                     self.assertEqual(response.status_code, status)
                     self.assertEqual(response.json()["error"]["fields"][0]["field"], "audio")
         probe.assert_not_called()
-        self.repository.insert_item.assert_not_awaited()
+        self.publish_repository.insert_item.assert_not_awaited()
 
     @unittest.skipUnless(which("ffmpeg") and which("ffprobe"), "FFmpeg and ffprobe are required")
     def test_real_mp3_and_m4a_pass_validation(self):
@@ -173,7 +176,7 @@ class ItemAudioUploadTests(unittest.TestCase):
         response = self.post_form(photos)
         self.assertEqual(response.status_code, 422)
         self.assertEqual(response.json()["error"]["fields"][0]["field"], "images")
-        self.repository.insert_item.assert_not_awaited()
+        self.publish_repository.insert_item.assert_not_awaited()
 
     def test_failed_audio_upload_cleans_up_attempted_audio_and_photos(self):
         self.storage.upload_audio.side_effect = AudioStorageUnavailable
@@ -185,7 +188,7 @@ class ItemAudioUploadTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json()["error"]["code"], "AUDIO_STORAGE_UNAVAILABLE")
-        self.repository.insert_item.assert_not_awaited()
+        self.publish_repository.insert_item.assert_not_awaited()
         self.assertEqual(
             [call.args[0] for call in self.storage.delete.await_args_list],
             [self.storage.upload.await_args.args[0], self.storage.upload_audio.await_args.args[0]],
@@ -228,12 +231,12 @@ class ItemAudioUploadTests(unittest.TestCase):
             item = self.post_form(list(files.items())).json()
             path = f"/items/{item['id']}/audio"
 
-            self.repository.set_item_audio.side_effect = CatalogUnavailable
+            self.audio_repository.set_item_audio.side_effect = CatalogUnavailable
             self.assertEqual(self.client.put(path, files=files).status_code, 503)
             discarded_key = self.storage.upload_audio.await_args.args[0]
             self.storage.delete.assert_awaited_once_with(discarded_key)
 
-            self.repository.set_item_audio.side_effect = ItemCommitUncertain
+            self.audio_repository.set_item_audio.side_effect = ItemCommitUncertain
             uncertain = self.client.put(path, files=files)
             self.assertEqual(uncertain.json()["error"]["code"], "ITEM_AUDIO_UPDATE_UNCERTAIN")
             self.assertEqual(self.storage.delete.await_count, 1)
