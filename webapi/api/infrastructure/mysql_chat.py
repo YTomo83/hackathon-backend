@@ -148,17 +148,8 @@ class MySQLChatRepository:
             parameters["item_id"] = str(target_id)
         else:
             parameters["conversation_id"] = str(target_id)
-            # 返信先の商品を先に特定し、書き込みトランザクションの最初の読み取りは商品ロック後に行う。
-            async with self._transaction() as connection:
-                result = await connection.execute(text(f"""
-                    SELECT c.item_id FROM conversations AS c
-                    JOIN items AS i ON i.id = c.item_id
-                    WHERE c.id = :conversation_id AND {PARTICIPANT}
-                """), parameters)
-                item_id = result.scalar_one_or_none()
-                if item_id is None:
-                    raise ConversationNotFound
-                parameters["item_id"] = item_id
+            parameters["item_id"] = await self._find_reply_item_id(parameters)
+
         async with self._transaction() as connection:
             # 購入確定も先に商品をロックする。販売状態の判定から送信確定までを直列化する。
             result = await connection.execute(text("""
@@ -168,23 +159,9 @@ class MySQLChatRepository:
             if item is None:
                 raise ItemNotFound
 
-            if from_item:
-                if item["seller_id"] == parameters["user_id"]:
-                    raise OwnItem
-                result = await connection.execute(text("""
-                    SELECT id FROM conversations WHERE item_id = :item_id AND questioner_id = :user_id
-                """), parameters)
-                conversation_id = result.scalar_one_or_none()
-            else:
-                result = await connection.execute(text("""
-                    SELECT questioner_id FROM conversations
-                    WHERE id = :conversation_id AND item_id = :item_id
-                """), parameters)
-                questioner_id = result.scalar_one_or_none()
-                if questioner_id is None or parameters["user_id"] not in (questioner_id, item["seller_id"]):
-                    raise ConversationNotFound
-                conversation_id = parameters["conversation_id"]
-
+            conversation_id = await self._conversation_for_send(
+                connection, parameters, from_item=from_item, seller_id=item["seller_id"],
+            )
             if conversation_id is not None:
                 parameters["conversation_id"] = conversation_id
                 previous = await self._find_sent_message(connection, parameters)
@@ -195,26 +172,68 @@ class MySQLChatRepository:
 
             if item["status"] != "listed":
                 raise ItemSold
-            sent_at = datetime.now(UTC)
-            parameters.update(body=body, sent_at=sent_at.replace(tzinfo=None))
-            if conversation_id is None:
-                conversation_id = str(uuid4())
-                parameters["conversation_id"] = conversation_id
-                await connection.execute(text("""
-                    INSERT INTO conversations (id, item_id, questioner_id, created_at, last_message_at)
-                    VALUES (:conversation_id, :item_id, :user_id, :sent_at, :sent_at)
-                """), parameters)
+            return await self._insert_message(connection, parameters, user_id, client_message_id, body)
 
-            inserted = await connection.execute(text("""
-                INSERT INTO messages (conversation_id, sender_id, client_message_id, body, created_at)
-                VALUES (:conversation_id, :user_id, :client_message_id, :body, :sent_at)
+    async def _find_reply_item_id(self, parameters: dict[str, str]) -> str:
+        # 返信先の商品は別のトランザクションで特定し、送信時は最初に商品行をロックする。
+        async with self._transaction() as connection:
+            result = await connection.execute(text(f"""
+                SELECT c.item_id FROM conversations AS c
+                JOIN items AS i ON i.id = c.item_id
+                WHERE c.id = :conversation_id AND {PARTICIPANT}
             """), parameters)
+            item_id = result.scalar_one_or_none()
+            if item_id is None:
+                raise ConversationNotFound
+            return item_id
+
+    @staticmethod
+    async def _conversation_for_send(
+        connection: AsyncConnection, parameters: dict[str, str], *, from_item: bool, seller_id: str,
+    ) -> str | None:
+        user_id = parameters["user_id"]
+        if from_item:
+            if seller_id == user_id:
+                raise OwnItem
+            result = await connection.execute(text("""
+                SELECT id FROM conversations WHERE item_id = :item_id AND questioner_id = :user_id
+            """), parameters)
+            return result.scalar_one_or_none()
+
+        result = await connection.execute(text("""
+            SELECT questioner_id FROM conversations
+            WHERE id = :conversation_id AND item_id = :item_id
+        """), parameters)
+        questioner_id = result.scalar_one_or_none()
+        if questioner_id is None or user_id not in (questioner_id, seller_id):
+            raise ConversationNotFound
+        return parameters["conversation_id"]
+
+    @staticmethod
+    async def _insert_message(
+        connection: AsyncConnection, parameters: dict[str, str], user_id: UUID, client_message_id: UUID, body: str,
+    ) -> SentMessage:
+        sent_at = datetime.now(UTC)
+        values: dict[str, str | datetime] = {**parameters, "body": body, "sent_at": sent_at.replace(tzinfo=None)}
+        conversation_id = parameters.get("conversation_id")
+        if conversation_id is None:
+            conversation_id = str(uuid4())
+            values["conversation_id"] = conversation_id
             await connection.execute(text("""
-                UPDATE conversations SET last_message_at = GREATEST(last_message_at, :sent_at)
-                WHERE id = :conversation_id
-            """), parameters)
-            message = Message(str(inserted.lastrowid), user_id, client_message_id, body, sent_at)
-            return SentMessage(UUID(conversation_id), message, created=True)
+                INSERT INTO conversations (id, item_id, questioner_id, created_at, last_message_at)
+                VALUES (:conversation_id, :item_id, :user_id, :sent_at, :sent_at)
+            """), values)
+
+        inserted = await connection.execute(text("""
+            INSERT INTO messages (conversation_id, sender_id, client_message_id, body, created_at)
+            VALUES (:conversation_id, :user_id, :client_message_id, :body, :sent_at)
+        """), values)
+        await connection.execute(text("""
+            UPDATE conversations SET last_message_at = GREATEST(last_message_at, :sent_at)
+            WHERE id = :conversation_id
+        """), values)
+        message = Message(str(inserted.lastrowid), user_id, client_message_id, body, sent_at)
+        return SentMessage(UUID(conversation_id), message, created=True)
 
     async def _find_sent_message(self, connection: AsyncConnection, parameters: dict[str, str]) -> Message | None:
         result = await connection.execute(text(f"""

@@ -14,7 +14,7 @@ from ..application.chat import (
 from ..application.purchases import ItemSold, OwnItem
 from ..domain.models import ItemStatus
 from .cursors import CursorQuery, InvalidCursor, PageLimit, decode_cursor_payload, encode_cursor_payload, valid_cursor_timestamp
-from .errors import ErrorResponse, error_response
+from .errors import ErrorResponse, error_response, item_not_found_response
 from .users import AuthenticatedRoute, CurrentUser, unauthenticated_response
 
 
@@ -29,7 +29,7 @@ class ChatRoute(AuthenticatedRoute):
                 message = "本文は1〜1,000文字で入力し、送信IDを指定してください。" if request.method == "POST" else "会話IDや履歴の取得条件を確認してください。"
                 response = error_response(422, "VALIDATION_ERROR", message)
             except ItemNotFound:
-                response = error_response(404, "ITEM_NOT_FOUND", "商品が見つかりません。")
+                response = item_not_found_response()
             except ConversationNotFound:
                 response = error_response(404, "CONVERSATION_NOT_FOUND", "会話が見つかりません。")
             except ItemSold:

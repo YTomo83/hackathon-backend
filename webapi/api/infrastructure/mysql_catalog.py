@@ -17,24 +17,10 @@ from ..application.catalog import (
 )
 from ..domain.models import Category, Item
 from .gcs_item_images import public_item_image_url, public_item_object_url
+from .mysql_item_summary import ITEM_SUMMARY_COLUMNS, ITEM_SUMMARY_JOINS, item_summary_from_row
 
 
 logger = logging.getLogger(__name__)
-
-
-def item_summary_from_row(row: RowMapping, image_bucket: str) -> ItemSummary:
-    return ItemSummary(
-        id=UUID(row["id"]),
-        title=row["title"],
-        category=Category(row["category_id"], row["category_code"], row["category_name"]),
-        price=row["price"],
-        item_condition=row["item_condition"],
-        shipping_fee_payer=row["shipping_fee_payer"],
-        status=row["status"],
-        # MySQLのDATETIMEはタイムゾーンを持たないため、保存時のUTCを明示する。
-        created_at=row["created_at"].replace(tzinfo=UTC),
-        cover_image_url=public_item_image_url(image_bucket, row["cover_image_key"]),
-    )
 
 
 class MySQLCatalogRepository:
@@ -52,6 +38,15 @@ class MySQLCatalogRepository:
         except SQLAlchemyError as error:
             logger.warning("Catalog storage unavailable: %s", type(error).__name__)
             raise CatalogUnavailable from error
+
+    async def _read_after_commit_error(
+        self, statement: str, parameters: dict[str, object],
+    ) -> Sequence[RowMapping]:
+        try:
+            return await self._read(statement, parameters)
+        except CatalogUnavailable as error:
+            # 保存結果が不明な間は、呼び出し元で写真や音源を削除しない。
+            raise ItemCommitUncertain from error
 
     async def list_categories(self) -> list[Category]:
         rows = await self._read("SELECT id, code, name FROM categories ORDER BY id ASC")
@@ -111,13 +106,10 @@ class MySQLCatalogRepository:
                 FROM items AS i JOIN categories AS c ON c.id = i.category_id
                 WHERE i.status = 'listed' AND c.code IN ({placeholders})
             )
-            SELECT i.id, i.title, i.category_id, c.code AS category_code,
-                   c.name AS category_name, i.price, i.item_condition,
-                   i.shipping_fee_payer, i.status, i.created_at, cover.object_key AS cover_image_key
+            SELECT {ITEM_SUMMARY_COLUMNS}, i.price
             FROM ranked_items AS ranked
             JOIN items AS i ON i.id = ranked.id
-            JOIN categories AS c ON c.id = i.category_id
-            LEFT JOIN item_images AS cover ON cover.item_id = i.id AND cover.`position` = 1
+            {ITEM_SUMMARY_JOINS}
             WHERE ranked.item_rank = 1
         """, parameters)
         return {row["category_code"]: item_summary_from_row(row, self.image_bucket) for row in rows}
@@ -153,11 +145,9 @@ class MySQLCatalogRepository:
 
         where = " AND ".join(conditions)
         rows = await self._read(f"""
-            SELECT i.id, i.title, i.category_id, c.code AS category_code,
-                   c.name AS category_name, i.price, i.item_condition,
-                   i.shipping_fee_payer, i.status, i.created_at, cover.object_key AS cover_image_key
-            FROM items AS i JOIN categories AS c ON c.id = i.category_id
-            LEFT JOIN item_images AS cover ON cover.item_id = i.id AND cover.`position` = 1
+            SELECT {ITEM_SUMMARY_COLUMNS}, i.price
+            FROM items AS i
+            {ITEM_SUMMARY_JOINS}
             WHERE {where}
             ORDER BY i.created_at DESC, i.id DESC
             LIMIT :limit
@@ -190,11 +180,9 @@ class MySQLCatalogRepository:
         where = " AND ".join(conditions)
 
         rows = await self._read(f"""
-            SELECT i.id, i.title, i.category_id, c.code AS category_code, c.name AS category_name,
-                   {price} AS price, i.item_condition, i.shipping_fee_payer, i.status, i.created_at,
-                   {activity_at} AS activity_at, cover.object_key AS cover_image_key
-            FROM items AS i {join} JOIN categories AS c ON c.id = i.category_id
-            LEFT JOIN item_images AS cover ON cover.item_id = i.id AND cover.`position` = 1
+            SELECT {ITEM_SUMMARY_COLUMNS}, {price} AS price, {activity_at} AS activity_at
+            FROM items AS i {join}
+            {ITEM_SUMMARY_JOINS}
             WHERE {where}
             ORDER BY {activity_at} DESC, {item_id} DESC
             LIMIT :limit
@@ -326,12 +314,9 @@ class MySQLCatalogRepository:
             logger.warning("Catalog write unavailable: %s", type(error).__name__)
             if (image_keys or audio_key is not None) and detail is not None:
                 # COMMITの応答を失った場合、別接続のロック読み取りで元の処理の確定を待つ。
-                try:
-                    rows = await self._read(
-                        "SELECT id FROM items WHERE id = :id FOR SHARE", {"id": str(item.id)}
-                    )
-                except CatalogUnavailable as read_error:
-                    raise ItemCommitUncertain from read_error
+                rows = await self._read_after_commit_error(
+                    "SELECT id FROM items WHERE id = :id FOR SHARE", {"id": str(item.id)},
+                )
                 if rows:
                     return detail
             raise CatalogUnavailable from error
@@ -350,7 +335,7 @@ class MySQLCatalogRepository:
     async def set_item_audio(
         self, item_id: UUID, seller_id: UUID, audio_key: str | None
     ) -> ItemAudioChange:
-        parameters = {"id": str(item_id)}
+        parameters: dict[str, object] = {"id": str(item_id)}
         change = None
         try:
             async with self.engine.begin() as connection:
@@ -370,12 +355,9 @@ class MySQLCatalogRepository:
             logger.warning("Item audio write unavailable: %s", type(error).__name__)
             if change is not None:
                 # ロックした再照会で、コミット応答を失った場合の保存結果を確認する。
-                try:
-                    rows = await self._read(
-                        "SELECT audio_object_key FROM items WHERE id = :id FOR SHARE", parameters,
-                    )
-                except CatalogUnavailable as read_error:
-                    raise ItemCommitUncertain from read_error
+                rows = await self._read_after_commit_error(
+                    "SELECT audio_object_key FROM items WHERE id = :id FOR SHARE", parameters,
+                )
                 if rows and rows[0]["audio_object_key"] == audio_key:
                     return change
             raise CatalogUnavailable from error

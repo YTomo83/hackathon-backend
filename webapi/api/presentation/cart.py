@@ -11,7 +11,7 @@ from ..application.cart import Cart, CartItem, CartUnavailable
 from ..application.catalog import ItemNotFound
 from ..application.purchases import ItemSold, OwnItem
 from .catalog import ItemSummaryResponse
-from .errors import ErrorResponse, error_response
+from .errors import ErrorResponse, error_response, item_not_found_response, item_sold_response
 from .users import AuthenticatedRoute, CurrentUser, unauthenticated_response
 
 
@@ -25,11 +25,11 @@ class CartRoute(AuthenticatedRoute):
             except RequestValidationError:
                 return error_response(422, "VALIDATION_ERROR", "商品IDを確認してください。")
             except ItemNotFound:
-                return error_response(404, "ITEM_NOT_FOUND", "商品が見つかりません。")
+                return item_not_found_response()
             except OwnItem:
                 return error_response(403, "OWN_ITEM", "自分の出品はカートに追加できません。")
             except ItemSold:
-                return error_response(409, "ITEM_SOLD", "この商品は売り切れです。")
+                return item_sold_response()
             except CartUnavailable:
                 return error_response(503, "DATABASE_UNAVAILABLE", "カートを読み込みまたは更新できませんでした。")
 

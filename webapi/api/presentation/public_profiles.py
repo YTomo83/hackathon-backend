@@ -16,7 +16,7 @@ from .catalog import ItemsResponse
 from .cursors import (
     CursorQuery, InvalidCursor, PageLimit, decode_cursor_payload, encode_cursor_payload, valid_cursor_timestamp,
 )
-from .errors import ErrorResponse, error_response
+from .errors import ErrorResponse, error_response, invalid_user_list_response, user_not_found_response
 
 
 class ListingCursorPayload(BaseModel):
@@ -37,9 +37,9 @@ class PublicProfileRoute(APIRoute):
             except InvalidCursor:
                 return error_response(422, "VALIDATION_ERROR", "同じ出品者の一覧で取得したカーソルを指定してください。")
             except RequestValidationError:
-                return error_response(422, "VALIDATION_ERROR", "ユーザーIDまたは一覧の指定を確認してください。")
+                return invalid_user_list_response()
             except UserNotFound:
-                return error_response(404, "USER_NOT_FOUND", "ユーザーが見つかりません。")
+                return user_not_found_response()
             except UserRepositoryUnavailable:
                 return error_response(503, "DATABASE_UNAVAILABLE", "プロフィールを取得できませんでした。")
             except CatalogUnavailable:

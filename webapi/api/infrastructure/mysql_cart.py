@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from ..application.cart import CartItem, CartUnavailable
 from ..application.catalog import ItemNotFound
 from ..application.purchases import ItemSold, OwnItem
-from .mysql_catalog import item_summary_from_row
+from .mysql_item_summary import ITEM_SUMMARY_COLUMNS, ITEM_SUMMARY_JOINS, item_summary_from_row
 
 
 logger = logging.getLogger(__name__)
@@ -25,15 +25,11 @@ class MySQLCartRepository:
     async def list_items(self, user_id: UUID) -> list[CartItem]:
         try:
             async with self.engine.connect() as connection:
-                result = await connection.execute(text("""
-                    SELECT i.id, i.title, i.category_id, c.code AS category_code,
-                           c.name AS category_name, i.price, i.item_condition,
-                           i.shipping_fee_payer, i.status, i.created_at, ci.added_at,
-                           cover.object_key AS cover_image_key
+                result = await connection.execute(text(f"""
+                    SELECT {ITEM_SUMMARY_COLUMNS}, i.price, ci.added_at
                     FROM cart_items AS ci
                     JOIN items AS i ON i.id = ci.item_id
-                    JOIN categories AS c ON c.id = i.category_id
-                    LEFT JOIN item_images AS cover ON cover.item_id = i.id AND cover.`position` = 1
+                    {ITEM_SUMMARY_JOINS}
                     WHERE ci.user_id = :user_id
                     ORDER BY ci.added_at DESC, ci.item_id DESC
                 """), {"user_id": str(user_id)})

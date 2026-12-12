@@ -8,6 +8,7 @@ from unicodedata import normalize
 from uuid import UUID, uuid4
 
 from ..domain.models import Category, Item, ItemCondition, ItemDraft, ItemStatus, ShippingFeePayer
+from .pagination import page_from_rows
 
 
 logger = logging.getLogger(__name__)
@@ -97,7 +98,7 @@ class ItemPage:
     next_cursor: ItemCursor | None
 
 
-class CatalogRepository(Protocol):
+class CatalogReadRepository(Protocol):
     async def list_categories(self) -> list[Category]: ...
 
     async def category_exists(self, category_id: int) -> bool: ...
@@ -109,10 +110,16 @@ class CatalogRepository(Protocol):
 
     async def find_item(self, item_id: UUID) -> ItemDetail | None: ...
 
+
+class ItemPublishRepository(Protocol):
+    async def category_exists(self, category_id: int) -> bool: ...
+
     async def insert_item(
         self, item: Item, image_keys: tuple[str, ...] = (), *, audio_key: str | None = None
     ) -> ItemDetail: ...
 
+
+class ItemAudioRepository(Protocol):
     async def require_owner(self, item_id: UUID, seller_id: UUID) -> None: ...
 
     async def set_item_audio(
@@ -141,7 +148,7 @@ def normalize_search_text(text: str) -> str:
 
 
 class BrowseCatalog:
-    def __init__(self, repository: CatalogRepository):
+    def __init__(self, repository: CatalogReadRepository):
         self.repository = repository
 
     async def list_categories(self) -> list[Category]:
@@ -158,11 +165,9 @@ class BrowseCatalog:
             if not await self.repository.category_exists(category_id):
                 raise CategoryNotFound
 
-        items = rows[:limit]
-        next_cursor = None
-        if len(rows) > limit:
-            last = items[-1]
-            next_cursor = ItemCursor(last.created_at, last.id, category_id)
+        items, next_cursor = page_from_rows(
+            rows, limit, lambda last: ItemCursor(last.created_at, last.id, category_id),
+        )
         return ItemPage(items, next_cursor)
 
     async def get_item(self, item_id: UUID) -> ItemDetail:
@@ -174,7 +179,7 @@ class BrowseCatalog:
 
 
 class PublishItem:
-    def __init__(self, repository: CatalogRepository, storage: ItemMediaStorage | None = None):
+    def __init__(self, repository: ItemPublishRepository, storage: ItemMediaStorage | None = None):
         self.repository = repository
         self.storage = storage
 
@@ -218,7 +223,7 @@ class PublishItem:
 
 
 class EditItemAudio:
-    def __init__(self, repository: CatalogRepository, storage: ItemMediaStorage | None):
+    def __init__(self, repository: ItemAudioRepository, storage: ItemMediaStorage | None):
         self.repository = repository
         self.storage = storage
 

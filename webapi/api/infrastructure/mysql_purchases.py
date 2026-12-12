@@ -6,7 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from ..application.catalog import ItemNotFound
 from ..application.purchases import ItemNotInCart, ItemSold, OwnItem, Purchase, PurchaseUnavailable
@@ -50,50 +50,61 @@ class MySQLPurchaseRepository:
 
                 if item["status"] == "sold":
                     # 購入済みの再送は、カートから削除済みでも同じ結果を返す。
-                    result = await connection.execute(text("""
-                        SELECT id, price_at_purchase, purchased_at FROM purchases
-                        WHERE item_id = :item_id AND buyer_id = :buyer_id
-                    """), parameters)
-                    purchase = result.mappings().one_or_none()
+                    purchase = await self._find_existing_purchase(connection, parameters)
                     if purchase is None:
                         raise ItemSold
                     return purchase_from_row(purchase, item_id, item, self.image_bucket), False
 
-                # 商品の次にカート行をロックし、確定の途中で取り除かれないようにする。
-                cart_entry = await connection.execute(text("""
-                    SELECT item_id FROM cart_items
-                    WHERE user_id = :buyer_id AND item_id = :item_id FOR UPDATE
-                """), parameters)
-                if cart_entry.scalar_one_or_none() is None:
-                    raise ItemNotInCart
-
-                purchased_at = datetime.now(UTC)
-                result = await connection.execute(text("""
-                    INSERT INTO purchases (item_id, buyer_id, price_at_purchase, purchased_at)
-                    VALUES (:item_id, :buyer_id, :price_at_purchase, :purchased_at)
-                """), {
-                    **parameters,
-                    "price_at_purchase": item["price"],
-                    "purchased_at": purchased_at.replace(tzinfo=None),
-                })
-                await connection.execute(
-                    text("UPDATE items SET status = 'sold' WHERE id = :item_id"), parameters
-                )
-                await connection.execute(text("""
-                    DELETE FROM cart_items WHERE user_id = :buyer_id AND item_id = :item_id
-                """), parameters)
-                return Purchase(
-                    id=result.lastrowid,
-                    item_id=item_id,
-                    item_title=item["title"],
-                    price_at_purchase=item["price"],
-                    purchased_at=purchased_at,
-                    shipping_fee_payer=item["shipping_fee_payer"],
-                    cover_image_url=public_item_image_url(self.image_bucket, item["cover_image_key"]),
-                ), True
+                return await self._record_purchase(connection, item_id, item, parameters), True
         except SQLAlchemyError as error:
             logger.warning("Purchase write unavailable: %s", type(error).__name__)
             raise PurchaseUnavailable from error
+
+    @staticmethod
+    async def _find_existing_purchase(
+        connection: AsyncConnection, parameters: dict[str, str],
+    ) -> RowMapping | None:
+        result = await connection.execute(text("""
+            SELECT id, price_at_purchase, purchased_at FROM purchases
+            WHERE item_id = :item_id AND buyer_id = :buyer_id
+        """), parameters)
+        return result.mappings().one_or_none()
+
+    async def _record_purchase(
+        self, connection: AsyncConnection, item_id: UUID, item: RowMapping, parameters: dict[str, str],
+    ) -> Purchase:
+        # 商品の次にカート行をロックし、確定の途中で取り除かれないようにする。
+        cart_entry = await connection.execute(text("""
+            SELECT item_id FROM cart_items
+            WHERE user_id = :buyer_id AND item_id = :item_id FOR UPDATE
+        """), parameters)
+        if cart_entry.scalar_one_or_none() is None:
+            raise ItemNotInCart
+
+        purchased_at = datetime.now(UTC)
+        result = await connection.execute(text("""
+            INSERT INTO purchases (item_id, buyer_id, price_at_purchase, purchased_at)
+            VALUES (:item_id, :buyer_id, :price_at_purchase, :purchased_at)
+        """), {
+            **parameters,
+            "price_at_purchase": item["price"],
+            "purchased_at": purchased_at.replace(tzinfo=None),
+        })
+        await connection.execute(
+            text("UPDATE items SET status = 'sold' WHERE id = :item_id"), parameters
+        )
+        await connection.execute(text("""
+            DELETE FROM cart_items WHERE user_id = :buyer_id AND item_id = :item_id
+        """), parameters)
+        return Purchase(
+            id=result.lastrowid,
+            item_id=item_id,
+            item_title=item["title"],
+            price_at_purchase=item["price"],
+            purchased_at=purchased_at,
+            shipping_fee_payer=item["shipping_fee_payer"],
+            cover_image_url=public_item_image_url(self.image_bucket, item["cover_image_key"]),
+        )
 
     async def find_for_buyer(self, purchase_id: int, buyer_id: UUID) -> Purchase | None:
         try:

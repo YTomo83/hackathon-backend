@@ -8,7 +8,7 @@ from uuid import UUID
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from api.application.catalog import BrowseCatalog, CatalogRepository, ItemSummary, normalize_search_text
+from api.application.catalog import BrowseCatalog, CatalogReadRepository, ItemSummary, normalize_search_text
 from api.domain.models import MAX_CATEGORY_ID, Category
 from api.presentation.catalog import router
 
@@ -24,7 +24,7 @@ class CatalogSearchTests(unittest.TestCase):
             self.make_item(2, "ＲＯＬＡＮＤ SH-101", self.synthesizers),
             self.make_item(1, "Roland RD", self.keyboards),
         ]
-        self.repository = AsyncMock(spec=CatalogRepository)
+        self.repository = AsyncMock(spec=CatalogReadRepository)
         self.repository.list_listed_items.side_effect = self.list_listed_items
         self.repository.category_exists.side_effect = (MAX_CATEGORY_ID, 1).__contains__
         app = FastAPI()

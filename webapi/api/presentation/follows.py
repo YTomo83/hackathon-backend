@@ -14,7 +14,9 @@ from .catalog import ItemsResponse
 from .cursors import (
     CursorQuery, InvalidCursor, PageLimit, decode_cursor_payload, encode_cursor_payload, valid_cursor_timestamp,
 )
-from .errors import ErrorResponse, error_response
+from .errors import (
+    ErrorResponse, error_response, invalid_list_cursor_response, invalid_user_list_response, user_not_found_response,
+)
 from .users import AuthenticatedRoute, CurrentUser, unauthenticated_response
 
 
@@ -26,13 +28,13 @@ class FollowRoute(AuthenticatedRoute):
             try:
                 return await handler(request)
             except InvalidCursor:
-                return error_response(422, "VALIDATION_ERROR", "同じ一覧で取得したカーソルを指定してください。")
+                return invalid_list_cursor_response()
             except RequestValidationError:
-                return error_response(422, "VALIDATION_ERROR", "ユーザーIDまたは一覧の指定を確認してください。")
+                return invalid_user_list_response()
             except OwnFollow:
                 return error_response(403, "OWN_FOLLOW", "自分自身はフォローできません。")
             except UserNotFound:
-                return error_response(404, "USER_NOT_FOUND", "ユーザーが見つかりません。")
+                return user_not_found_response()
             except (FollowsUnavailable, CatalogUnavailable):
                 return error_response(503, "DATABASE_UNAVAILABLE", "フォロー情報を読み込みまたは更新できませんでした。")
 

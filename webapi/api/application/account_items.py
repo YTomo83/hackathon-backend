@@ -6,6 +6,7 @@ from typing import Literal, Protocol
 from uuid import UUID
 
 from .catalog import ItemSummary
+from .pagination import page_from_rows
 
 
 ItemCollection = Literal["history", "purchases", "listings"]
@@ -40,11 +41,13 @@ class AccountItems:
         self, user_id: UUID, collection: ItemCollection, limit: int, cursor: AccountItemCursor | None
     ) -> AccountItemPage:
         rows = await self.repository.list_account_items(user_id, collection, limit + 1, cursor)
-        next_cursor = None
-        if len(rows) > limit:
-            last, activity_at = rows[limit - 1]
-            next_cursor = AccountItemCursor(activity_at, last.id, collection)
-        return AccountItemPage([item for item, _ in rows[:limit]], next_cursor)
+
+        def cursor_for(row: tuple[ItemSummary, datetime]) -> AccountItemCursor:
+            item, activity_at = row
+            return AccountItemCursor(activity_at, item.id, collection)
+
+        page, next_cursor = page_from_rows(rows, limit, cursor_for)
+        return AccountItemPage([item for item, _ in page], next_cursor)
 
     async def record_view(self, user_id: UUID, item_id: UUID) -> None:
         await self.repository.record_view(user_id, item_id)
